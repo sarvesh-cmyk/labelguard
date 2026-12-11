@@ -103,10 +103,17 @@
     if (typeof v === 'boolean') return v;
     var n = norm(v); return v != null && n !== '' && n !== 'none' && n !== 'unclear' && n !== 'no' && n !== 'false';
   }
-  function findAny(text, patterns) {
+  function findAny(text, patterns, skipNegated) {
     for (var i = 0; i < patterns.length; i++) {
       var r = rx(patterns[i]); if (!r) continue;
-      var m = text.match(r); if (m) return m[2];
+      if (!skipNegated) { var m = text.match(r); if (m) return m[2]; continue; }
+      // disclaimers ("not intended to treat, cure…") are not claims, even when other text is printed in between
+      var g = new RegExp(r.source, 'gi'), mm;
+      while ((mm = g.exec(text))) {
+        var before = text.slice(Math.max(0, mm.index - 90), mm.index + 1);
+        if (!/\b(not|never|no)\s+(intended|meant|designed|to be used)\b|\bnot\s+(to|for)\b|\bdoes\s+not\b|\bwithout\b/.test(before)) return mm[2];
+        if (g.lastIndex === mm.index) g.lastIndex++;
+      }
     }
     return null;
   }
@@ -289,7 +296,7 @@
     /* ---------- 5. Restricted words and phrases ---------- */
     (lib.terms || []).forEach(function (t) {
       if (t.active === false) return;
-      var hit = findAny(without(allText, t.exceptions), patternsOf(t));
+      var hit = findAny(without(allText, t.exceptions), patternsOf(t), t.severity === 'critical' || t.id === 'disease');
       if (hit) { var tf = add('term:' + t.id, t.severity || 'major', t.body || 'Restricted wording', '"' + hit + '" — ' + (t.title || t.term), t.rule || '', t.ref, t.refUrl); if ((t.suggest || []).length) { tf.suggest = t.suggest; tf.hit = hit; } }
     });
 
@@ -379,7 +386,8 @@
     var cfg = o.config || {}, roles = o.roles || {}, ver = o.version || {};
     var depts = cfg.requiredDepts || ['npd', 'artwork', 'qc', 'regulatory', 'packaging'];
     var minScore = num(cfg.minScore) || 90;
-    var res = { byDept: {}, valid: [], invalid: [], code: 'review', label: 'In review' };
+    var byVotes = cfg.approvalRule === 'votes', minVotes = Math.max(1, num(cfg.minVotes) || 4);
+    var res = { byDept: {}, valid: [], invalid: [], code: 'review', label: 'In review', rule: byVotes ? 'votes' : 'departments', minVotes: minVotes };
     depts.forEach(function (d) { res.byDept[d] = { approve: [], changes: [], reject: [] }; });
     (o.acts || []).forEach(function (a) {
       if (a.type !== 'vote') return;
@@ -390,13 +398,18 @@
       else if (cfg.creatorCanApprove === false && a.uid === ver.createdBy && a.dept !== 'artwork') why = 'uploader cannot approve for ' + a.dept;
       if (why) { res.invalid.push({ act: a, why: why }); return; }
       res.valid.push(a);
+      if (!res.byDept[a.dept] && byVotes) res.byDept[a.dept] = { approve: [], changes: [], reject: [] };
       if (res.byDept[a.dept]) res.byDept[a.dept][a.decision] && res.byDept[a.dept][a.decision].push(a);
     });
     var anyReject = res.valid.some(function (a) { return a.decision === 'reject'; });
     var anyChanges = res.valid.some(function (a) { return a.decision === 'changes'; });
-    var allApproved = depts.every(function (d) { return res.byDept[d].approve.length > 0; });
+    var approvers = {}; res.valid.forEach(function (a) { if (a.decision === 'approve') approvers[a.uid] = 1; });
+    res.approvals = Object.keys(approvers).length;
+    var allApproved = byVotes ? res.approvals >= minVotes : depts.every(function (d) { return res.byDept[d].approve.length > 0; });
     var sc = o.score || { score: 0, counts: { critical: 1 } };
-    res.missing = depts.filter(function (d) { return !res.byDept[d].approve.length; });
+    res.missing = byVotes ? [] : depts.filter(function (d) { return !res.byDept[d].approve.length; });
+    res.votesNeeded = byVotes ? Math.max(0, minVotes - res.approvals) : 0;
+    if (byVotes && allApproved) { anyReject = false; anyChanges = false; }   // enough approvals: a minority vote is recorded but does not block
     if (o.released) { res.code = 'released'; res.label = 'Released for print'; }
     else if (!ver.extracted) { res.code = 'draft'; res.label = 'Draft — awaiting scan'; }
     else if (anyReject) { res.code = 'rejected'; res.label = 'Rejected'; }
@@ -470,6 +483,7 @@
         var unitM = rest.match(/\(\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\s*\)/) || rest.match(/\d\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\b/);
         var pct = null, nums = [];
         var re = /(-?\d+(?:\.\d+)?)\s*(%)?/g, m;
+        if (hint.ocr) rest = rest.replace(/^\s*\(\s*[g9q0]\s*[)|]?/, ' (g) ').replace(/(^|[\s|])[oO](?=[\s|%]|$)/g, '$10');   // "(9)" / "(0" = "(g)"; a lone "o" in a number column = 0
         var body = rest.replace(/\(\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\s*\)/g, ' ')
           .replace(/(^|[^a-z])(nil|nd|n\.d\.?|not detected|bdl|below detection limit|traces?|absent)(?![a-z])/g, '$1 0 ');   // printed words that mean zero
         if (hint.ocr) { var fn = body.search(/\d/); if (fn >= 0) { var tail = body.slice(fn).search(/[a-z]{3,}/); if (tail > 0) body = body.slice(0, fn + tail); } }
@@ -567,7 +581,13 @@
       if (fixedAny) x.uncertain.push('Decimal points in the nutrition table were restored automatically (picture text) — confirm the values on the Label data tab');
     }
     var lic = []; var lre = /(?:lic(?:en[cs]e)?\.?\s*no\.?|fssai(?:\s*lic\w*)?(?:\s*no\.?)?|reg(?:istration)?\.?\s*no\.?)\s*[:\-]?\s*(\d[\d\s]{12,18}\d)/gi, lm;
-    while ((lm = lre.exec(flat))) { var d = lm[1].replace(/\s/g, ''); if (d.length >= 14 && lic.indexOf(d.slice(0, 14)) < 0) lic.push(d.slice(0, 14)); }
+    var licPartial = [];
+    while ((lm = lre.exec(flat))) {
+      var d = lm[1].replace(/\s/g, '');
+      if (hint.ocr && d.length !== 14) { licPartial.push(d); continue; }   // a picture misread: don't guess digits
+      if (d.length >= 14 && lic.indexOf(d.slice(0, 14)) < 0) lic.push(d.slice(0, 14));
+    }
+    if (licPartial.length) x.uncertain.push('Licence number(s) only partly read (' + licPartial.join(', ') + ') — check them on the artwork');
     x.licenceNumbers = lic;
     if (hint.ocr && !lic.length) { var pl = flat.match(/(?:lic(?:en[cs]e)?\.?\s*no\.?|fssai)\s*[:\-]?\s*(\d[\d\s]{9,13}\d)/i); if (pl) x.uncertain.push('Licence number only partly read (' + pl[1].replace(/\s/g, '') + ') — check it on the artwork'); }
     x.netQuantity = grab(/\bnet\.?\s*(?:wt\.?|weight|quantity|qty|content)\.?\s*[:\-]?\s*(\d+(?:\.\d+)?\s*(?:kg|g|gm|grams?|mg|ml|l|ltr|litres?|capsules?|tablets?|sachets?|n))\b/i, 1);
@@ -591,7 +611,10 @@
     if (!x.ingredientsText) x.uncertain.push('No ingredient statement found in the text');
     if (!x.nutrition.length) x.uncertain.push('No nutrition table found in the text');
     x.uncertain.push('Logos and the veg / non-veg mark cannot be seen by the built-in reader — check them on the artwork');
-    var gm = flat.match(/\b(89\d{11})\b/); if (gm) x.gtin = gm[1];
+    var ean = function (g) { var t = 0; for (var i = 0; i < 12; i++) t += (+g[i]) * (i % 2 ? 3 : 1); return (10 - t % 10) % 10 === +g[12]; };
+    var gs = []; (flat.replace(/(\d)\s(?=\d)/g, '$1').match(/\b89\d{11}\b/g) || []).forEach(function (g) { if (ean(g) && gs.indexOf(g) < 0) gs.push(g); });
+    if (gs.length) x.gtin = gs[0];
+    if (gs.length > 1) x.uncertain.push('More than one barcode found (' + gs.join(', ') + ') — one artwork should hold one SKU; check you uploaded the right files');
     x.allText = raw.slice(0, 30000);
     return x;
   }

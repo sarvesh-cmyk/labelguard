@@ -223,6 +223,8 @@
      <p class="sm mute">Create an account for each colleague here: type their real work email, pick their access, and give them the temporary password. They choose their own password at first sign-in. <b>Viewer</b> reads only · <b>Contributor</b> uploads, votes, proposes library changes · <b>Editor</b> also releases for print and edits the library, workflow and accounts.</p>
      <div class="form" style="margin-top:10px"><div class="fld"><label for="ac_n">Name</label><input id="ac_n" maxlength="80"></div><div class="fld"><label for="ac_e">Work email</label><input id="ac_e" type="email"></div>
       <div class="fld"><label for="ac_l">Access</label><select id="ac_l"><option value="contributor">Contributor</option><option value="viewer">Viewer</option><option value="editor">Editor</option></select></div>
+      <div class="fld"><label for="ac_d">Department</label><select id="ac_d"><option value="">(add later)</option>${typeof DEPTS !== 'undefined' ? Object.entries(DEPTS).map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('') : ''}</select></div>
+      <div class="fld"><label for="ac_t">Role / title</label><input id="ac_t" maxlength="60" placeholder="e.g. QC Lead"></div>
       <div class="fld"><label for="ac_p">Temporary password</label><div class="row" style="flex-wrap:nowrap"><input id="ac_p" value="${genPw()}"><button class="btn sm" type="button" id="ac_g">New</button></div></div></div>
      <div class="row" style="margin-top:10px"><button class="btn pri" id="ac_add">Create account</button><span class="sm" id="ac_m"></span></div>
      ${pend.length ? `<div class="zone" style="margin-top:12px"><h3>Signed up by themselves (${pend.length})</h3><p class="sm mute">Only approve people you recognise — anyone can type any email when signing up themselves.</p>${pend.map(u => `<div class="row" style="margin-top:8px"><b>${esc(u.name)}</b> <span class="sm mute">${esc(u.email)}</span><select data-ap-lv="${esc(u.id)}" style="max-width:170px"><option value="contributor">Contributor</option><option value="viewer">Viewer</option><option value="editor">Editor</option></select><button class="btn ok sm" data-ap="${esc(u.id)}">Approve</button><button class="btn sm" data-rej="${esc(u.id)}">Refuse</button></div>`).join('')}</div>` : ''}
@@ -234,7 +236,14 @@
     el.querySelector('#ac_add').onclick = async () => {
       const body = { action: 'create', name: el.querySelector('#ac_n').value.trim(), email: el.querySelector('#ac_e').value.trim(), level: el.querySelector('#ac_l').value, password: el.querySelector('#ac_p').value };
       const b = el.querySelector('#ac_add'); b.disabled = true; msg('Creating…');
-      try { await accountsFn(body); await renderAccounts(el); el.querySelector('#ac_m').textContent = `Created. Send ${body.name}: the link ${site} , their email ${body.email} and the temporary password ${body.password} — then add them to their department under Members.`; }
+      const dept = el.querySelector('#ac_d').value, title = el.querySelector('#ac_t').value.trim().slice(0, 60);
+      try {
+        const res = await accountsFn(body); let uid = res && (res.id || res.userId || (res.user && res.user.id));
+        if (!uid) { const { data: p } = await sb.from('profiles').select('id,email').ilike('email', body.email).limit(1); uid = p && p[0] && p[0].id; }
+        let roleNote = '';
+        if (dept && uid) { const { error: re } = await sb.from('docs').upsert({ path: 'roles/' + uid, data: { dept, title, head: false, at: new Date().toISOString(), by: me.id } }); roleNote = re ? ' (Could not set the department automatically — add it under Members.)' : ` They are in ${typeof DEPTS !== 'undefined' ? DEPTS[dept] : dept}${title ? ' as ' + title : ''}.`; }
+        await renderAccounts(el); el.querySelector('#ac_m').textContent = `Created. Send ${body.name}: the link ${site} , their email ${body.email} and the temporary password ${body.password}.` + (dept ? roleNote : ' Add them to their department under Members.');
+      }
       catch (e) { msg(e.message); b.disabled = false; }
     };
     el.querySelectorAll('[data-ap]').forEach(b => b.onclick = () => setLv(b.dataset.ap, el.querySelector(`[data-ap-lv="${b.dataset.ap}"]`).value));

@@ -20,7 +20,10 @@ const fmtD = iso => { if (!iso) return '—'; const d = new Date(iso); return d.
 const uidName = uid => `<span class="who" data-uid="${esc(uid)}">${esc(S.names[uid] || '…')}</span>`;
 const myRole = () => S.roles[S.me] || null;
 const isReg = () => myRole()?.dept === 'regulatory';
-const cfg = () => S.config || { requiredDepts: ['npd', 'artwork', 'qc', 'regulatory', 'packaging'], minScore: 90, creatorCanApprove: false, checklists: {} };
+const cfg = () => S.config || { requiredDepts: ['npd', 'artwork', 'qc', 'regulatory', 'packaging'], minScore: 90, creatorCanApprove: false, checklists: {}, approvalRule: 'departments', minVotes: 4 };
+const byVotes = () => cfg().approvalRule === 'votes';
+const voteDepts = () => byVotes() ? Object.keys(DEPTS).filter(d => cfg().requiredDepts.includes(d) || Object.values(S.roles).some(m => m.dept === d)) : cfg().requiredDepts;
+const roleTitle = uid => { const m = S.roles[uid]; return m && m.title ? m.title : ''; };
 const safeId = s => String(s).replace(/[^A-Za-z0-9_\-.~:@+]/g, '_').slice(0, 120);
 const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 function note(html) { const n = $('#note'); if (!html) { n.style.display = 'none'; return; } $('#notein').innerHTML = html; n.style.display = 'block'; }
@@ -96,7 +99,7 @@ async function fillNames() {
   $$('.who[data-uid]').forEach(e => e.textContent = S.names[e.dataset.uid] || 'Someone');
 }
 
-const BUILD = 'v8 · 11 Dec 2026';
+const BUILD = 'v10 · 11 Dec 2026';
 document.addEventListener('DOMContentLoaded', () => { const n = document.getElementById('nav'); if (n && !document.getElementById('lgbuild')) { const b = document.createElement('span'); b.id = 'lgbuild'; b.className = 'sm'; b.style.cssText = 'margin-inline-start:auto;opacity:.75;align-self:center'; b.textContent = BUILD; n.appendChild(b); } });
 if (document.readyState !== 'loading') setTimeout(() => document.dispatchEvent(new Event('DOMContentLoaded')), 0);
 /* ---------- routing ---------- */
@@ -180,10 +183,14 @@ function viewDash(v) {
 
 /* ---------- files: PDF/images → page previews ---------- */
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(s); }); }
+/* Reading libraries ship inside the site (lib/), so company firewalls or a CDN outage can't stop reading.
+   The public CDN is only a fallback for older installs that lack the lib/ folder. */
+const LIB = p => new URL('lib/' + p, location.href).href;
+async function loadLib(local, cdn) { try { await loadScript(LIB(local)); } catch (e) { await loadScript(cdn); } }
 async function pdfjs() {
   if (window.pdfjsLib) return window.pdfjsLib;
-  await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js');
-  await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+  await loadLib('pdf.worker.min.js', 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js');
+  await loadLib('pdf.min.js', 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
   return window.pdfjsLib;
 }
 const toBlob = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q || 0.88));
@@ -326,6 +333,7 @@ async function renderSources(sources, progress) {
     } else {
       progress(`Preparing ${src.name || 'image'}…`);
       const img = await loadImage(src.blob); const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+      (R.sizes = R.sizes || []).push({ name: src.name || 'image', w: img.naturalWidth, h: img.naturalHeight });
       const big = document.createElement('canvas'); big.width = Math.round(img.naturalWidth * k); big.height = Math.round(img.naturalHeight * k);
       const x = big.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, big.width, big.height); x.drawImage(img, 0, 0, big.width, big.height);
       R.overview.push(await overviewOf(big)); await cutTiles(big, R.overview.length, R.tiles); big.width = big.height = 0;
@@ -334,8 +342,12 @@ async function renderSources(sources, progress) {
   return R;
 }
 const isDocx = src => /wordprocessingml/i.test(src.type || '') || /\.docx$/i.test(src.name || '');
-async function mammothLib() { if (window.mammoth) return window.mammoth; await loadScript('https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js'); return window.mammoth; }
-async function tesseractLib() { if (window.Tesseract) return window.Tesseract; await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'); return window.Tesseract; }
+async function mammothLib() { if (window.mammoth) return window.mammoth; await loadLib('mammoth.browser.min.js', 'https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js'); return window.mammoth; }
+async function tesseractLib() { if (window.Tesseract) return window.Tesseract; await loadLib('tesseract/tesseract.min.js', 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'); return window.Tesseract; }
+async function ocrWorker(T, logger) {
+  try { return await T.createWorker('eng', 1, { logger, workerPath: LIB('tesseract/worker.min.js'), corePath: LIB('tesseract/'), langPath: LIB('tesseract/lang'), gzip: true }); }
+  catch (e) { return T.createWorker('eng', 1, { logger }); }   // fall back to the public CDN
+}
 async function readArtwork(sources, aw, progress) {
   if (S.sample) {
     try { return await readWithAI(sources, aw, progress); }
@@ -358,7 +370,7 @@ async function readWithoutAI(sources, aw, progress) {
   if (text.replace(/\s+/g, '').length < 300 && R.tiles.length) {
     progress('Loading the text recogniser (first time takes a minute)…');
     const T = await tesseractLib(); let i = 0, pass = '';
-    const worker = await T.createWorker('eng', 1, { logger: m => { if (m.status === 'recognizing text') progress(`Recognising text in section ${i + 1} of ${R.tiles.length}${pass}… ${Math.round((m.progress || 0) * 100)}%`); } });
+    const worker = await ocrWorker(T, m => { if (m.status === 'recognizing text') progress(`Recognising text in section ${i + 1} of ${R.tiles.length}${pass}… ${Math.round((m.progress || 0) * 100)}%`); });
     try {
       await worker.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '1' });   // automatic layout: keeps side-by-side columns apart
       for (; i < R.tiles.length; i++) {
@@ -392,7 +404,7 @@ async function readWithoutAI(sources, aw, progress) {
           const pc = await blobCanvas(R.overview[k], 1600), prep = prepForOcr(pc, 0, true, true);
           const { data } = await worker.recognize(prep);
           if ((data.confidence || 0) >= 45 && data.text) ocrText += '\n' + data.text.trim();
-          (data.lines || []).forEach(l => { const tx = (l.text || '').trim(); if (l.bbox && /[A-Za-z]{3}/.test(tx) && l.confidence > 60) bigLines.push({ tile: 'p' + k, t: tx, h: (l.bbox.y1 - l.bbox.y0) / prep.width, w: (l.bbox.x1 - l.bbox.x0) / prep.width, y: l.bbox.y0 / prep.width }); });
+          (data.lines || []).forEach(l => { const tx = (l.text || '').trim(); if (l.bbox && /[A-Za-z]{3}/.test(tx) && l.confidence > 40) bigLines.push({ tile: 'p' + k, t: tx, h: (l.bbox.y1 - l.bbox.y0) / prep.width, w: (l.bbox.x1 - l.bbox.x0) / prep.width, y: l.bbox.y0 / prep.width }); });
           pc.width = pc.height = 0;
         } catch (e) { }
       }
@@ -403,23 +415,10 @@ async function readWithoutAI(sources, aw, progress) {
   progress('Working out the label details…');
   const x = cleanExtract(E.parseLabelText(text, { name: aw.name, physicalState: aw.physicalState, ocr }));
   let unr = (x.unreadable || []).slice();
-  if (!x.productName && (R.big || []).length) {   // PDF: the product name is set in the largest type
-    const skip = /nutrition|ingredient|serving|net\s*w|mrp|batch|www\.|\.com|rebuilt|^\W*$|^\d/i;
-    const cand = R.big.filter(b => !skip.test(b.t) && b.t.replace(/[^A-Za-z]/g, '').length >= 3).sort((a, b) => b.h - a.h);
-    if (cand.length) {
-      const top = cand[0], same = cand.filter(b => b.h >= top.h * 0.25 && Math.abs(b.x - top.x) < top.h * 3 && Math.abs(b.y - top.y) < top.h * 1.2).sort((a, b) => a.y - b.y || a.x - b.x);
-      const seen = new Set(), parts = same.map(b => b.t).filter(t => !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase()));
-      const nm = parts.join(' ').replace(/\s+/g, ' ').trim(); if (nm.length >= 4 && nm.length <= 80) x.productName = nm;
-    }
-  }
-  if (!x.productName && bigLines.length) {   // the product name is usually the biggest text on the pack
-    const skip = /nutrition|ingredient|information|serving|per\s*serve|net\s*w|mrp|batch|customer|manufactured|marketed|www\.|\.com|clinically|proven|daily/i;
-    const cand = bigLines.filter(l => l.w > l.h * 2 && !skip.test(l.t) && !/trademark|registration|registered/i.test(l.t) && l.t.replace(/[^A-Za-z]/g, '').length >= 4).sort((a, b) => b.h - a.h);
-    if (cand.length) {
-      const top = cand[0], same = cand.filter(l => l.tile === top.tile && l.h >= top.h * 0.75 && Math.abs(l.y - top.y) < top.h * 3).sort((a, b) => a.y - b.y);
-      const nm = same.map(l => l.t.replace(/[^A-Za-z0-9&+'\- ]/g, '').trim()).join(' ').replace(/\s+/g, ' ').trim();
-      if (nm.length >= 4) x.productName = nm.replace(/\b([A-Z])([A-Z]+)\b/g, (m, a, b) => a + b.toLowerCase());
-    }
+  if (!x.productName) {
+    const pdfC = (R.big || []).map(b => ({ src: 'pdf', tile: 'pdf', t: b.t, h: b.h, w: Math.max(b.h * 3, b.t.length * b.h * 0.5), y: b.y, x: b.x }));
+    const nm = pickProductName(pdfC.length ? pdfC : bigLines, !!pdfC.length);
+    if (nm) x.productName = nm;
   }
   if (!x.productName) {   // built-in reader can't judge the brand name on the front; the file name usually carries it
     const nm = sources.map(s => String(s.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/\(\d+\)/g, ' ').replace(/\d+\s*[x×*]\s*\d+(\s*[x×*]\s*\d+)?\s*mm/gi, ' ').replace(/\b\d{1,2}[-.]\d{1,2}[-.]\d{2,4}\b/g, ' ').replace(/\b(new|kld|old|rev\w*|draft|print|cdr|flat bottom|stand ?up|pouch|carton|label|sticker|jar)\b/gi, ' ').replace(/\d{8,14}/g, ' ').replace(/[_]+/g, ' ').replace(/\b(front|back|side|f|b|fop|bop|final|artwork|aw|v\d+)\b/gi, ' ').replace(/[\s\-]+$/g, '').replace(/\s+/g, ' ').trim()).find(t => t.length >= 3);
@@ -432,9 +431,33 @@ async function readWithoutAI(sources, aw, progress) {
   // The FSSAI logo carries the word "fssai" on its own; the licence line has "FSSAI Lic. No." with it.
   if (/(^|\n)[^a-z0-9\n]{0,4}fssai[^a-z0-9\n]{0,4}(\n|$)/i.test(ocrText) || /(^|[^A-Za-z])(?!FSSAI\b)[fFIlJj|]?[sS]{1,2}[aA][iIl1!\]|](?=\s*(?:LIC|Lic|lic)\b)/.test(ocrText) || /(^|\n)\s*fssai\s*(\n|$)/.test(text)) { x.fssaiLogo = 'yes'; unr = unr.filter(k => k !== 'fssaiLogo'); }
   x.unreadable = unr;
+  const small = (R.sizes || []).filter(z => Math.max(z.w, z.h) < 1500);
+  if (small.length) (x.uncertain = x.uncertain || []).unshift('Low-resolution picture (' + small.map(z => z.name + ': ' + z.w + '×' + z.h + ' px').join(', ') + ') — small print may be misread. Upload the print PDF or an export of at least 2,000 px for a reliable check');
   x.source = 'built-in reader'; if (!x.allText) x.allText = text.slice(0, 30000);
   x.readWith = { method: ocr ? 'built-in (text recognition)' : 'built-in (file text)', textLayer: !ocr, sections: R.tiles.length, sectionsRead: R.tiles.length, marks, problems: [] };
   return x;
+}
+/* Product name = the biggest, word-like text on the pack, preferring text printed more than once (front and back).
+   Table rows, numbers, contact details, statutory lines and sideways text are never taken as a name. */
+const NAME_SKIP = /\b(nutrition\w*|ingredients?|serving\w*|per\s*(100|serve)|energy|kcal|protein\s*\(|carbohydrate|sugars?\s*\(|sodium|fat\s*\(|rda|net\s*(wt|weight|quantity)|mrp|usp|batch|mfg|expiry|use\s*by|best\s*before|lic\.?|licen[cs]e|fssai|manufactured|marketed|owned|customer|care|email|call\s*us|follow\s*us|scan|country\s*of\s*origin|registered|trademark|nutraceutical|health\s*supplement|for\s*adults|not\s*for|warning|storage|allergen|daily\s*prebiotics|www|\.com|rebuilt)\b|[@|:]|\d{3,}/i;
+function pickProductName(lines, fromPdf) {
+  const clean = t => String(t || '').replace(/[™®©"“”'|*•]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const ok = l => { const t = clean(l.t), letters = t.replace(/[^A-Za-z]/g, '').length, digits = t.replace(/\D/g, '').length;
+    return letters >= 4 && digits <= letters * 0.15 && !NAME_SKIP.test(t) && (fromPdf || l.w > l.h * 2) && t.split(' ').length <= 8; };
+  const C = lines.filter(ok).map(l => ({ ...l, t: clean(l.t) }));
+  if (!C.length) return null;
+  const key = t => t.toLowerCase().replace(/[^a-z]/g, '');
+  const reps = {}; C.forEach(l => { const k = key(l.t); (reps[k] = reps[k] || new Set()).add(String(l.tile).replace(/^p/, '')); });
+  const score = l => l.h * (1 + 0.6 * Math.min(2, (reps[key(l.t)] ? reps[key(l.t)].size : 1) - 1)) * (/^[A-Z0-9 &+\-]+$/.test(l.t) ? 1.1 : 1);
+  const top = C.slice().sort((a, b) => score(b) - score(a))[0];
+  // join lines of the same headline (stacked lines next to the top one, similar size)
+  const lo = fromPdf ? 0.25 : 0.6, near = fromPdf ? 1.2 : 1.4;
+  const group = C.filter(l => l.tile === top.tile && l.h >= top.h * lo && l.h <= top.h * 1.6 && Math.abs(l.y - top.y) < top.h * near && (!fromPdf || Math.abs(l.x - top.x) < top.h * 3))
+    .sort((a, b) => a.y - b.y || (a.x || 0) - (b.x || 0));
+  const seen = new Set(), parts = group.map(l => l.t).filter(t => !seen.has(key(t)) && seen.add(key(t)));
+  let nm = parts.join(' ').replace(/\s+/g, ' ').trim();
+  if (nm.length < 4 || nm.length > 80) nm = top.t;
+  return /[a-z]/.test(nm) ? nm : nm.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
 }
 async function blobCanvas(blob, maxSide) {
   const img = await loadImage(blob); const k = maxSide ? Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight)) : 1;
@@ -651,8 +674,10 @@ function viewNew(v) {
     tok.extract.then(async x => {
       if (S.np !== tok) return; rbar(100);
       const read = !!x; x = x || {};
-      const g = x.gtin || gtinOf(files.map(f => f.name).join(' '));
+      const g = gtinOf(files.map(f => f.name).join(' ')) || x.gtin;
       tok.gtin = g;
+      const dup = g && S.artworks.find(a => a.gtin === g || gtinOf(a.sku) === g);
+      if (dup) { const w = $('#n_dup') || (() => { const d = document.createElement('div'); d.id = 'n_dup'; d.className = 'zone sm'; d.style.marginTop = '8px'; $('#n_read').after(d); return d; })(); w.innerHTML = `An artwork with barcode ${esc(g)} already exists: <a href="#aw-${esc(dup.id)}"><b>${esc(dup.name)}</b></a>. If this is a revision, open it and use <b>Upload new version</b> so its history and approvals stay together.`; }
       fill('n_name', x.productName); fill('n_brand', x.brand); fill('n_sku', x.skuOrCode || x.gtin);
       fill('n_cat', x.suggest?.category); fill('n_pack', x.suggest?.packFormat);
       fill('n_state', x.physicalState || (x.servingUnit === 'ml' ? 'liquid' : x.servingUnit === 'g' ? 'solid' : null));
@@ -735,7 +760,7 @@ function viewArtwork(v, id, fromData) {
     <p class="sm mute" style="margin-top:8px">${(ver.files || []).map(f => `${esc(f.name)} · ${(f.size / 1024 / 1024).toFixed(2)} MB · <a ${blobAttr(f.assetId, 'href')} target="_blank" rel="noopener">original</a><br><code>sha256 ${esc(f.sha256)}</code>`).join('<br>')}</p>
     ${ver.note ? `<div class="zone sm" style="margin-top:8px"><b>Reviewer note:</b> ${esc(ver.note)}</div>` : ''}
    </aside>
-   <section><div class="tabs" role="tablist">${[['findings', 'Findings'], ['data', 'Label data'], ['approvals', 'Approvals'], ['history', 'History']].map(([k, l]) => `<button role="tab" aria-selected="${S.tab === k}" data-t="${k}">${l}${k === 'approvals' ? ` (${cfg().requiredDepts.length - st.missing.length}/${cfg().requiredDepts.length})` : ''}</button>`).join('')}</div><div id="tabc"></div></section>
+   <section><div class="tabs" role="tablist">${[['findings', 'Findings'], ['data', 'Label data'], ['approvals', 'Approvals'], ['history', 'History']].map(([k, l]) => `<button role="tab" aria-selected="${S.tab === k}" data-t="${k}">${l}${k === 'approvals' ? (byVotes() ? ` (${st.approvals || 0}/${cfg().minVotes || 4})` : ` (${cfg().requiredDepts.length - st.missing.length}/${cfg().requiredDepts.length})`) : ''}</button>`).join('')}</div><div id="tabc"></div></section>
   </div>`;
   $$('[data-v]', v).forEach(b => b.onclick = () => { S.selV = +b.dataset.v; S.dirty = false; route(); });
   $$('.pages img', v).forEach(img => img.onclick = () => modal(`<img src="${img.src}" alt="${esc(img.alt)}">`));
@@ -904,20 +929,21 @@ function tabApprovals(el, aw, ver, C, locked) {
   const canRelease = st.code === 'ready' && S.admin && r?.dept === 'regulatory' && !C.rel && dh;
   el.innerHTML = `
   ${C.rel ? `<div class="zone" style="margin-bottom:14px"><b class="okc">Released for print</b> by ${uidName(C.rel.by)} on ${fmtD(C.rel.at)} at score ${esc(C.rel.score)}. Print vendors' files can be checked under <a href="#verify">Verify print file</a>.</div>` : ''}
-  ${canRelease ? `<div class="zone" style="margin-bottom:14px"><b>All departments have approved and the score passes the gate.</b><p class="sm">Releasing locks this version and records its file fingerprints for print verification.</p><button class="btn ok" id="rel">Release version ${ver.v} for print</button></div>` : ''}
+  ${canRelease ? `<div class="zone" style="margin-bottom:14px"><b>${byVotes() ? `${st.approvals} approvals (needed ${c.minVotes || 4})` : 'All departments have approved'} and the score passes the gate.</b><p class="sm">Releasing locks this version and records its file fingerprints for print verification.</p><button class="btn ok" id="rel">Release version ${ver.v} for print</button></div>` : ''}
   ${st.code === 'ready' && !canRelease && !C.rel ? '<div class="zone sm" style="margin-bottom:14px">Ready for release. A Regulatory head with Editor access releases it.</div>' : ''}
-  ${!C.rel && st.code !== 'ready' && st.missing.length ? `<p class="sm mute">Still needed: ${st.missing.map(d => esc(DEPTS[d] || d)).join(', ')}.${!gateOK && C.sc ? ' The score gate is not met yet.' : ''}</p>` : ''}
-  ${c.requiredDepts.map(d => { const b = st.byDept[d] || { approve: [], changes: [], reject: [] }; const valid = [...b.approve, ...b.changes, ...b.reject]; const inval = st.invalid.filter(i => i.act.dept === d && i.act.v === ver.v);
+  ${byVotes() ? `<div class="zone sm" style="margin-bottom:12px"><b>Rule:</b> score at least ${esc(c.minScore)} with no critical findings, and at least <b>${esc(c.minVotes || 4)}</b> approvals from the team. <b>${st.approvals || 0}</b> so far${st.votesNeeded ? ` — ${st.votesNeeded} more needed` : ''}.${!gateOK && C.sc ? ' The score gate is not met yet.' : ''}</div>` : ''}
+  ${!byVotes() && !C.rel && st.code !== 'ready' && st.missing.length ? `<p class="sm mute">Still needed: ${st.missing.map(d => esc(DEPTS[d] || d)).join(', ')}.${!gateOK && C.sc ? ' The score gate is not met yet.' : ''}</p>` : ''}
+  ${voteDepts().map(d => { const b = st.byDept[d] || { approve: [], changes: [], reject: [] }; const valid = [...b.approve, ...b.changes, ...b.reject]; const inval = st.invalid.filter(i => i.act.dept === d && i.act.v === ver.v);
    const mine = r?.dept === d && !locked; const list = (c.checklists || {})[d] || [];
    return `<div class="dept ${b.approve.length && !b.changes.length && !b.reject.length ? 'done' : ''}"><div class="row" style="justify-content:space-between"><h3>${esc(DEPTS[d] || d)}</h3><span class="sm ${b.reject.length ? 'critical' : b.changes.length ? 'major' : b.approve.length ? 'okc' : 'mute'}">${b.reject.length ? 'Rejected' : b.changes.length ? 'Changes requested' : b.approve.length ? 'Approved' : 'Awaiting vote'}</span></div>
     ${valid.map(a => voteLine(a)).join('')}${inval.map(i => voteLine(i.act, i.why)).join('')}
     ${mine ? `<form class="vf" data-d="${d}" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px"><div class="sm" style="font-weight:600">Your vote${myVote ? ' (replaces your previous vote)' : ''}</div>
       ${list.map((t, i) => `<label class="row sm" style="margin-top:6px;flex-wrap:nowrap;align-items:flex-start"><input type="checkbox" data-ci="${i}" style="flex:none;margin-top:2px"> ${esc(t)}</label>`).join('')}
       <textarea data-cm placeholder="Comment (required for changes or rejection)" style="margin-top:8px;min-height:60px" maxlength="2000"></textarea>
-      <div class="row" style="margin-top:8px"><button type="button" class="btn ok sm" data-dec="approve" ${(d === 'regulatory' || d === 'qc') && !gateOK ? 'disabled title="Score gate not met or critical findings open"' : ''}>Approve</button><button type="button" class="btn sm" data-dec="changes">Request changes</button><button type="button" class="btn bad sm" data-dec="reject">Reject</button><span class="sm mute" data-msg></span></div>
-      ${(d === 'regulatory' || d === 'qc') && !gateOK ? '<p class="sm mute">Approval opens once there are no open critical findings and the score is at least ' + c.minScore + '.</p>' : ''}</form>` : ''}
+      <div class="row" style="margin-top:8px"><button type="button" class="btn ok sm" data-dec="approve" ${(byVotes() || d === 'regulatory' || d === 'qc') && !gateOK ? 'disabled title="Score gate not met or critical findings open"' : ''}>Approve</button><button type="button" class="btn sm" data-dec="changes">Request changes</button><button type="button" class="btn bad sm" data-dec="reject">Reject</button><span class="sm mute" data-msg></span></div>
+      ${(byVotes() || d === 'regulatory' || d === 'qc') && !gateOK ? '<p class="sm mute">Approval opens once there are no open critical findings and the score is at least ' + c.minScore + '.</p>' : ''}</form>` : ''}
    </div>`; }).join('')}
-  ${!r ? '<p class="sm mute">You are not on a team, so you cannot vote. <a href="#team">Request a team</a>.</p>' : (!c.requiredDepts.includes(r.dept) ? '<p class="sm mute">Your team is not a required approver in the current workflow.</p>' : '')}`;
+  ${!r ? '<p class="sm mute">You are not on a team, so you cannot vote. <a href="#team">Request a team</a>.</p>' : (!byVotes() && !c.requiredDepts.includes(r.dept) ? '<p class="sm mute">Your team is not a required approver in the current workflow.</p>' : '')}`;
   $$('.vf', el).forEach(f => $$('[data-dec]', f).forEach(b => b.onclick = async () => {
     const dec = b.dataset.dec, checks = $$('[data-ci]', f).map(i => i.checked), cm = $('[data-cm]', f).value.trim(), m = $('[data-msg]', f);
     if (dec === 'approve' && checks.some(x => !x)) { m.textContent = 'Tick every checklist item to approve.'; return; }
@@ -939,7 +965,7 @@ function tabApprovals(el, aw, ver, C, locked) {
 }
 function voteLine(a, why) {
   const cls = a.decision === 'approve' ? 'okc' : a.decision === 'reject' ? 'critical' : 'major';
-  return `<div class="vote ${why ? 'bad' : ''}"><b class="${cls}">${a.decision === 'approve' ? 'Approved' : a.decision === 'reject' ? 'Rejected' : 'Changes requested'}</b> ${uidName(a.uid)} <span class="sm mute">${fmtD(a.at)}</span>${a.comment ? `<span class="sm">“${esc(a.comment)}”</span>` : ''}${why ? `<span class="sm mute" style="text-decoration:none">(does not count: ${esc(why)})</span>` : ''}</div>`;
+  return `<div class="vote ${why ? 'bad' : ''}"><b class="${cls}">${a.decision === 'approve' ? 'Approved' : a.decision === 'reject' ? 'Rejected' : 'Changes requested'}</b> ${uidName(a.uid)}${roleTitle(a.uid) ? ` <span class="sm">(${esc(roleTitle(a.uid))})</span>` : ''} <span class="sm mute">${fmtD(a.at)}</span>${a.comment ? `<span class="sm">“${esc(a.comment)}”</span>` : ''}${why ? `<span class="sm mute" style="text-decoration:none">(does not count: ${esc(why)})</span>` : ''}</div>`;
 }
 function tabHistory(el, aw) {
   const acts = allActs(a => a.aw === aw.id).sort((a, b) => String(b.at).localeCompare(String(a.at)));
@@ -1055,42 +1081,61 @@ function libImport(c) {
 }
 
 /* ---------- team & workflow ---------- */
+function onceCol(path) { return new Promise((res, rej) => { let u = null, done = false; u = S.db.collection(path).onSnapshot(s => { if (done) return; done = true; res(s.docs.map(d => ({ id: d.id, ...d.data() }))); setTimeout(() => { try { u && u(); } catch (e) { } }, 0); }, e => { if (!done) { done = true; rej(e); } }); }); }
+async function downloadBackup(btn) {
+  btn.disabled = true; const old = btn.textContent;
+  try {
+    const out = { exportedAt: now(), app: BUILD, library: S.lib, roles: S.roles, releases: S.releases, proposals: S.proposals, artworks: [] };
+    for (let i = 0; i < S.artworks.length; i++) { const a = S.artworks[i]; btn.textContent = `Exporting ${i + 1} of ${S.artworks.length}…`; let versions = []; try { versions = await onceCol(`artworks/${a.id}/versions`); } catch (e) { } out.artworks.push({ ...a, versions }); }
+    const blob = new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }), url = URL.createObjectURL(blob), l = document.createElement('a');
+    l.href = url; l.download = 'compliance-backup-' + new Date().toISOString().slice(0, 10) + '.json'; document.body.appendChild(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast('Backup downloaded. Keep it somewhere safe (e.g. the shared drive).');
+  } catch (e) { toast('Backup failed: ' + (e.message || e), true); } finally { btn.disabled = false; btn.textContent = old; }
+}
 function viewTeam(v) {
   const r = myRole(), c = cfg();
   const members = Object.entries(S.roles).sort((a, b) => String(a[1].dept).localeCompare(String(b[1].dept)));
   const myReq = S.rolereq.find(x => x.id === S.me);
-  v.innerHTML = `<h1>Team &amp; workflow</h1>
-  <section class="panel" style="margin-top:16px"><h2>Your access</h2><p>${S.me ? (r ? `You are in <b>${esc(DEPTS[r.dept] || r.dept)}</b>${r.head ? ' as head' : ''}.` : 'You are not assigned to a team, so you can read but not vote.') : 'Sign in to claude.ai to take part.'} ${S.admin ? 'You have Editor rights: you manage the team, workflow and library.' : ''}</p>
-  ${S.me && !r ? `<div class="row"><select id="rq" style="max-width:280px">${Object.entries(DEPTS).map(([k, l]) => `<option value="${k}" ${myReq?.dept === k ? 'selected' : ''}>${l}</option>`).join('')}</select><button class="btn pri" id="rqb">${myReq ? 'Update request' : 'Request to join'}</button></div>${myReq ? '<p class="sm mute">Request pending with an admin.</p>' : ''}` : ''}</section>
+  v.innerHTML = `<h1>Team &amp; workflow</h1>${S.admin ? `<div class="row" style="margin-top:8px"><button class="btn sm" id="bk_go">Download full backup</button><span class="sm mute">All artworks, versions, approvals and the library as one file. Do this weekly. Artwork files themselves stay in storage.</span></div>` : ''}
+  <section class="panel" style="margin-top:16px"><h2>Your access</h2><p>${S.me ? (r ? `You are in <b>${esc(DEPTS[r.dept] || r.dept)}</b>${r.title ? ' as <b>' + esc(r.title) + '</b>' : r.head ? ' as head' : ''}.` : 'You are not assigned to a team, so you can read but not vote.') : 'Sign in to claude.ai to take part.'} ${S.admin ? 'You have Editor rights: you manage the team, workflow and library.' : ''}</p>
+  ${S.me && !r ? `<div class="row"><select id="rq" style="max-width:280px">${Object.entries(DEPTS).map(([k, l]) => `<option value="${k}" ${myReq?.dept === k ? 'selected' : ''}>${l}</option>`).join('')}</select><input id="rqt" placeholder="Your role, e.g. QC Lead" maxlength="60" style="max-width:220px" value="${esc(myReq?.title || '')}"><button class="btn pri" id="rqb">${myReq ? 'Update request' : 'Request to join'}</button></div>${myReq ? '<p class="sm mute">Request pending with an admin.</p>' : ''}` : ''}</section>
   <section style="margin-top:22px"><div class="row" style="justify-content:space-between"><h2>Members (${members.length})</h2></div>
   ${S.admin ? `<div class="panel" style="margin-top:10px"><div class="row"><input id="us" placeholder="Search colleagues by name" style="max-width:320px"><select id="ud" style="max-width:240px">${Object.entries(DEPTS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select><label class="row sm"><input type="checkbox" id="uh"> Head</label></div><div id="ures" class="row" style="margin-top:8px"></div></div>` : ''}
-  ${S.admin && S.rolereq.length ? `<div class="zone" style="margin-top:10px"><h3>Requests</h3>${S.rolereq.map(q => `<div class="row" style="margin-top:6px">${uidName(q.id)} → ${esc(DEPTS[q.dept] || q.dept)} <button class="btn ok sm" data-ok="${esc(q.id)}">Approve</button><button class="btn sm" data-no="${esc(q.id)}">Dismiss</button></div>`).join('')}</div>` : ''}
-  ${members.length ? `<div class="scroll" style="margin-top:10px"><table class="stack"><thead><tr><th>Name</th><th>Department</th><th>Head</th><th>Added</th>${S.admin ? '<th></th>' : ''}</tr></thead><tbody>${members.map(([uid, m]) => `<tr><td>${uidName(uid)}</td><td>${S.admin ? `<select data-dep="${esc(uid)}">${Object.entries(DEPTS).map(([k, l]) => `<option value="${k}" ${m.dept === k ? 'selected' : ''}>${l}</option>`).join('')}</select>` : esc(DEPTS[m.dept] || m.dept)}</td><td>${S.admin ? `<input type="checkbox" data-hd="${esc(uid)}" ${m.head ? 'checked' : ''}>` : m.head ? 'Yes' : ''}</td><td class="sm mute">${fmtD(m.at)}</td>${S.admin ? `<td><button class="btn sm" data-rm="${esc(uid)}">Remove</button></td>` : ''}</tr>`).join('')}</tbody></table></div><p class="sm mute">Each person belongs to one department, so one person cannot approve on behalf of two teams. ${SA ? 'Regulatory heads also need an Editor account (set under Login accounts) to release artworks and change the library.' : 'Regulatory heads also need Editor access on this artifact (set in Share) to release artworks and change the library.'}</p>` : '<div class="empty" style="margin-top:10px">No members yet. Admins add colleagues above.</div>'}</section>
+  ${S.admin && S.rolereq.length ? `<div class="zone" style="margin-top:10px"><h3>Requests</h3>${S.rolereq.map(q => `<div class="row" style="margin-top:6px">${uidName(q.id)}${q.title ? ' (' + esc(q.title) + ')' : ''} → ${esc(DEPTS[q.dept] || q.dept)} <button class="btn ok sm" data-ok="${esc(q.id)}">Approve</button><button class="btn sm" data-no="${esc(q.id)}">Dismiss</button></div>`).join('')}</div>` : ''}
+  ${members.length ? `<div class="scroll" style="margin-top:10px"><table class="stack"><thead><tr><th>Name</th><th>Role / title</th><th>Department</th><th>Head</th><th>Added</th>${S.admin ? '<th></th>' : ''}</tr></thead><tbody>${members.map(([uid, m]) => `<tr><td>${uidName(uid)}</td><td>${S.admin ? `<input data-ti="${esc(uid)}" value="${esc(m.title || '')}" placeholder="e.g. QC Lead" maxlength="60" style="min-width:140px">` : esc(m.title || '')}</td><td>${S.admin ? `<select data-dep="${esc(uid)}">${Object.entries(DEPTS).map(([k, l]) => `<option value="${k}" ${m.dept === k ? 'selected' : ''}>${l}</option>`).join('')}</select>` : esc(DEPTS[m.dept] || m.dept)}</td><td>${S.admin ? `<input type="checkbox" data-hd="${esc(uid)}" ${m.head ? 'checked' : ''}>` : m.head ? 'Yes' : ''}</td><td class="sm mute">${fmtD(m.at)}</td>${S.admin ? `<td><button class="btn sm" data-rm="${esc(uid)}">Remove</button></td>` : ''}</tr>`).join('')}</tbody></table></div><p class="sm mute">Each person belongs to one department, so one person cannot approve on behalf of two teams. ${SA ? 'Regulatory heads also need an Editor account (set under Login accounts) to release artworks and change the library.' : 'Regulatory heads also need Editor access on this artifact (set in Share) to release artworks and change the library.'}</p>` : '<div class="empty" style="margin-top:10px">No members yet. Admins add colleagues above.</div>'}</section>
   ${SA && S.admin ? '<section class="panel" style="margin-top:22px" id="accounts"></section>' : ''}
   <section class="panel" style="margin-top:22px"><h2>Workflow rules</h2>
-   <div class="form" style="margin-top:10px"><div class="fld wide"><label>Departments that must approve every version</label><div class="row">${Object.entries(DEPTS).map(([k, l]) => `<label class="row sm"><input type="checkbox" data-rd="${k}" ${c.requiredDepts.includes(k) ? 'checked' : ''} ${S.admin ? '' : 'disabled'}> ${l}</label>`).join('')}</div></div>
+   <div class="form" style="margin-top:10px"><div class="fld wide"><label>Approval rule</label><div class="row">
+     <label class="row sm"><input type="radio" name="arule" value="votes" ${c.approvalRule === 'votes' ? 'checked' : ''} ${S.admin ? '' : 'disabled'}> Number of approvals: at least <input id="mv" inputmode="numeric" value="${esc(c.minVotes || 4)}" style="width:56px" ${S.admin ? '' : 'disabled'}> people approve (each person votes once)</label>
+     <label class="row sm"><input type="radio" name="arule" value="departments" ${c.approvalRule !== 'votes' ? 'checked' : ''} ${S.admin ? '' : 'disabled'}> Every ticked department approves</label></div>
+     <p class="sm mute">With either rule, the artwork must also score at least the minimum below with no critical findings.</p></div>
+   <div class="fld wide"><label>Departments that must approve every version (department rule)</label><div class="row">${Object.entries(DEPTS).map(([k, l]) => `<label class="row sm"><input type="checkbox" data-rd="${k}" ${c.requiredDepts.includes(k) ? 'checked' : ''} ${S.admin ? '' : 'disabled'}> ${l}</label>`).join('')}</div></div>
    <div class="fld"><label for="ms">Minimum score to release</label><input id="ms" inputmode="numeric" value="${esc(c.minScore)}" ${S.admin ? '' : 'disabled'}></div>
    <div class="fld"><label><input type="checkbox" id="cca" ${c.creatorCanApprove ? 'checked' : ''} ${S.admin ? '' : 'disabled'}> Uploader may approve for departments other than Artwork</label></div>
    ${Object.entries(DEPTS).map(([k, l]) => `<div class="fld wide"><label for="cl_${k}">${l} checklist (one item per line)</label><textarea id="cl_${k}" ${S.admin ? '' : 'disabled'}>${esc(((c.checklists || {})[k] || []).join('\n'))}</textarea></div>`).join('')}</div>
    ${S.admin ? '<button class="btn pri" id="wsave" style="margin-top:12px">Save workflow</button>' : '<p class="sm mute">Only Editors change the workflow.</p>'}</section>`;
-  const rqb = $('#rqb', v); if (rqb) rqb.onclick = async () => { try { await S.db.doc('rolereq/' + S.me).set({ dept: $('#rq').value, at: now() }); toast('Request sent.'); } catch (e) { toast(dbErr(e), true); } };
+  const rqb = $('#rqb', v); if (rqb) rqb.onclick = async () => { try { await S.db.doc('rolereq/' + S.me).set({ dept: $('#rq').value, title: ($('#rqt') ? $('#rqt').value.trim().slice(0, 60) : ''), at: now() }); toast('Request sent.'); } catch (e) { toast(dbErr(e), true); } };
   if (!S.admin) return;
   if (SA && $('#accounts', v)) window.LG_PLATFORM.renderAccounts($('#accounts', v));
-  $$('[data-rd], #ms, #cca, [id^=cl_]', v).forEach(i => i.addEventListener('input', () => { S.dirty = true; }));
+  $$('[data-rd], #ms, #mv, [name=arule], #cca, [id^=cl_]', v).forEach(i => i.addEventListener('input', () => { S.dirty = true; }));
   const us = $('#us', v); let t;
   const search = async () => { const hits = await S.user.search(us.value.trim()); $('#ures').innerHTML = (hits || []).slice(0, 12).map(h => `<button class="btn sm" data-add="${esc(h.id)}">${esc(h.name || 'Someone')}</button>`).join('') || '<span class="sm mute">No matches</span>'; $$('[data-add]').forEach(b => b.onclick = async () => { try { await S.db.doc('roles/' + b.dataset.add).set({ dept: $('#ud').value, head: $('#uh').checked, at: now(), by: S.me }); toast('Added.'); } catch (e) { toast(dbErr(e), true); } }); };
   us.onfocus = () => { if (!us.value) search(); }; us.oninput = () => { clearTimeout(t); t = setTimeout(search, 250); };
   $$('[data-dep]', v).forEach(s => s.onchange = () => S.db.doc('roles/' + s.dataset.dep).update({ dept: s.value, at: now(), by: S.me }).catch(e => toast(dbErr(e), true)));
+  $$('[data-ti]', v).forEach(s => s.onchange = () => S.db.doc('roles/' + s.dataset.ti).update({ title: s.value.trim().slice(0, 60), at: now(), by: S.me }).then(() => toast('Role saved.')).catch(e => toast(dbErr(e), true)));
   $$('[data-hd]', v).forEach(s => s.onchange = () => S.db.doc('roles/' + s.dataset.hd).update({ head: s.checked }).catch(e => toast(dbErr(e), true)));
   $$('[data-rm]', v).forEach(b => b.onclick = () => { if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'Click to confirm'; return; } S.db.doc('roles/' + b.dataset.rm).delete().catch(e => toast(dbErr(e), true)); });
-  $$('[data-ok]', v).forEach(b => b.onclick = async () => { const q = S.rolereq.find(x => x.id === b.dataset.ok); try { await S.db.doc('roles/' + q.id).set({ dept: q.dept, head: false, at: now(), by: S.me }); await S.db.doc('rolereq/' + q.id).delete(); } catch (e) { toast(dbErr(e), true); } });
+  $$('[data-ok]', v).forEach(b => b.onclick = async () => { const q = S.rolereq.find(x => x.id === b.dataset.ok); try { await S.db.doc('roles/' + q.id).set({ dept: q.dept, title: q.title || '', head: false, at: now(), by: S.me }); await S.db.doc('rolereq/' + q.id).delete(); } catch (e) { toast(dbErr(e), true); } });
   $$('[data-no]', v).forEach(b => b.onclick = () => S.db.doc('rolereq/' + b.dataset.no).delete().catch(e => toast(dbErr(e), true)));
   $('#wsave', v).onclick = async () => {
-    const rd = $$('[data-rd]', v).filter(i => i.checked).map(i => i.dataset.rd); if (!rd.includes('regulatory')) { toast('Regulatory Affairs must stay a required approver.', true); return; }
+    const rule = ($('[name=arule]:checked', v) || {}).value || 'departments', mv = Math.round(E.num($('#mv').value) || 0);
+    if (rule === 'votes' && (mv < 1 || mv > 50)) { toast('Number of approvals must be between 1 and 50.', true); return; }
+    const rd = $$('[data-rd]', v).filter(i => i.checked).map(i => i.dataset.rd); if (rule === 'departments' && !rd.includes('regulatory')) { toast('Regulatory Affairs must stay a required approver.', true); return; }
     const ms = E.num($('#ms').value); if (ms == null || ms < 50 || ms > 100) { toast('Minimum score must be between 50 and 100.', true); return; }
     const cl = {}; Object.keys(DEPTS).forEach(k => cl[k] = $('#cl_' + k).value.split('\n').map(s => s.trim()).filter(Boolean));
-    try { await S.db.doc('config/workflow').set({ requiredDepts: rd, minScore: ms, creatorCanApprove: $('#cca').checked, checklists: cl, updatedBy: S.me, updatedAt: now() }); S.dirty = false; toast('Workflow saved.'); } catch (e) { toast(dbErr(e), true); }
+    try { await S.db.doc('config/workflow').set({ approvalRule: rule, minVotes: mv || 4, requiredDepts: rd, minScore: ms, creatorCanApprove: $('#cca').checked, checklists: cl, updatedBy: S.me, updatedAt: now() }); S.dirty = false; toast('Workflow saved.'); } catch (e) { toast(dbErr(e), true); }
   };
+  const bk = $("#bk_go", v); if (bk) bk.onclick = () => downloadBackup(bk);
 }
 
 /* ---------- verify print file ---------- */
@@ -1109,7 +1154,7 @@ function viewVerify(v) {
 /* ---------- guide ---------- */
 function viewGuide(v) {
   v.innerHTML = `<h1>How Compliant works</h1><div class="grid2" style="margin-top:18px;align-items:start"><div>
-  <h2>The flow</h2><ol style="padding-inline-start:20px"><li><b>Artwork / NPD uploads</b> the print-ready file. Each upload is a numbered version with a file fingerprint.</li><li><b>Claude reads the artwork</b> into structured label data (nutrition table, ingredients, claims, declarations). A person checks it on the Label data tab — the scanner is only as good as this reading.</li><li><b>The rule engine checks</b> it against the library: mandatory declarations, nutrition completeness, per-serve and %RDA arithmetic, energy vs macros, claim thresholds, restricted wording (FSSAI and ASCI), ingredient status, veg/non-veg consistency, allergens and company rules.</li><li><b>Each department votes</b> on that exact version and data. Votes go stale automatically if the data or version changes.</li><li><b>A Regulatory head releases</b> it once every required department has approved, no critical finding is open and the score meets the gate.</li><li><b>Before printing</b>, anyone verifies the printer's file against released fingerprints.</li></ol>
+  <h2>The flow</h2><ol style="padding-inline-start:20px"><li><b>Artwork / NPD uploads</b> the print-ready file. Each upload is a numbered version with a file fingerprint.</li><li><b>The app reads the artwork</b> (PDF text, Word, or text recognition for pictures) into structured label data (nutrition table, ingredients, claims, declarations). A person checks it on the Label data tab — the scanner is only as good as this reading.</li><li><b>The rule engine checks</b> it against the library: mandatory declarations, nutrition completeness, per-serve and %RDA arithmetic, energy vs macros, claim thresholds, restricted wording (FSSAI and ASCI), ingredient status, veg/non-veg consistency, allergens and company rules.</li><li><b>Each department votes</b> on that exact version and data. Votes go stale automatically if the data or version changes.</li><li><b>A Regulatory head releases</b> it once every required department has approved, no critical finding is open and the score meets the gate.</li><li><b>Before printing</b>, anyone verifies the printer's file against released fingerprints.</li></ol>
   <h2 style="margin-top:20px">Score</h2><p>Starts at 100. Each open finding deducts: critical 25, major 8, minor 3, info 0. Any open critical caps the score at 49. Regulatory can waive a finding with a written justification; waivers are recorded under their name and void if the data changes.</p></div>
   <div class="zone"><h2>Safeguards built in</h2><ul style="padding-inline-start:20px"><li>Votes, waivers and releases are written into each person's own record, which nobody else — the owner included — can alter.</li><li>A vote counts only if the voter is currently in that department, voted on this version, and the label data is unchanged since.</li><li>One department per person; the uploader cannot approve for other departments (configurable).</li><li>Regulatory and QC cannot approve while critical findings are open.</li><li>Library changes by non-heads are proposals until a head applies them; imported entries start unverified.</li><li>Released versions are locked; changes need a new version and fresh approvals.</li></ul>
   <h2 style="margin-top:16px">What it cannot do</h2><ul style="padding-inline-start:20px"><li>It does not replace the Regulatory sign-off: it is a second pair of eyes, and the library is only as current as your team keeps it. Check the <a href="#library">Regulatory watch</a> list after every FSSAI notification.</li><li>It cannot measure physical font sizes, logo dimensions or colours in mm from a picture — those stay on the Artwork and Packaging checklists.</li><li>Category-specific additive limits need the formulation, which is not on the label: restricted ingredients are flagged for NPD/QC to confirm.</li><li>${SA ? 'Server administrators can change the code and database directly; restrict server access to IT and keep the Editor accounts to Regulatory heads. Every change is also written to a server audit log.' : 'Editors on this artifact can change its rules or code; keep the Editor list to Regulatory heads.'}</li></ul></div></div>`;
