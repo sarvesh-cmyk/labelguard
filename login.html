@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · LabelGuard</title>
+<link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#1240e0"><link rel="icon" href="icon-192.png">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0d14,#e8ebf5);--mute:light-dark(#545b6e,#9aa3bb);--line:light-dark(#d5dbef,#25304f);--co:#1240e0;--zone:light-dark(#eef2ff,#121a33)}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;grid-template-rows:auto 1fr;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif}
+.strip{background:var(--co);color:#fff;padding:14px max(4vw,16px);font:700 19px "Space Grotesk",Inter,sans-serif}
+main{display:grid;place-items:center;padding:24px 16px}
+form{width:100%;max-width:400px;background:var(--zone);border-radius:12px;padding:28px}
+h1{font:600 28px/1.1 "Space Grotesk",Inter,sans-serif;margin:0 0 6px}p{color:var(--mute);margin:0 0 14px;font-size:14px}
+label{display:block;font-size:13px;font-weight:600;color:var(--mute);margin:12px 0 4px}
+input{width:100%;font:inherit;font-size:16px;padding:11px 12px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+button{margin-top:18px;width:100%;min-height:46px;border:0;border-radius:6px;background:var(--co);color:#fff;font:600 16px Inter,sans-serif;cursor:pointer}
+.links{display:flex;justify-content:space-between;gap:10px;margin-top:14px;font-size:14px;flex-wrap:wrap}.links a{color:light-dark(#0b2fae,#8fa2ff)}
+#m{font-size:14px;min-height:20px;margin-top:10px}#m.bad{color:#c4122f}#m.ok{color:#0f7a3d}
+[hidden]{display:none!important}:focus-visible{outline:3px solid var(--co);outline-offset:2px}
+</style>
+</head>
+<body>
+<div class="strip">LabelGuard</div>
+<main>
+<form id="f" novalidate>
+  <h1 id="t">Sign in</h1><p id="s">Packaging artwork compliance and approvals.</p>
+  <div id="g_name" hidden><label for="name">Your full name</label><input id="name" autocomplete="name" maxlength="80"></div>
+  <div id="g_email"><label for="email">Work email</label><input id="email" type="email" autocomplete="username"></div>
+  <div id="g_pw"><label for="pw">Password</label><input id="pw" type="password" autocomplete="current-password"></div>
+  <div id="g_pw2" hidden><label for="pw2">Repeat password</label><input id="pw2" type="password" autocomplete="new-password"></div>
+  <button id="b">Sign in</button>
+  <div id="m" role="alert"></div>
+  <div class="links"><a href="#" id="l_mode">Back to sign in</a><a href="#" id="l_forgot">Forgot password?</a></div>
+</form>
+</main>
+<script src="config.js"></script>
+<script src="supabase.js"></script>
+<script>
+{
+  const C = window.LG_CONFIG || {};
+  const $ = id => document.getElementById(id);
+  const say = (t, ok) => { $('m').textContent = t; $('m').className = ok ? 'ok' : 'bad'; };
+  const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseAnonKey);
+  let mode = 'in';
+  const setMode = m => {
+    mode = m;
+    $('t').textContent = { in: 'Sign in', setup: 'Set up LabelGuard', forgot: 'Forgot your password?' }[m];
+    $('s').textContent = { in: 'Packaging artwork compliance and approvals.', setup: 'First-time setup by the owner. Use the owner email this LabelGuard was set up for, and choose a password of at least 10 characters.', forgot: 'Ask a LabelGuard admin (Regulatory head) to reset it. They open Team & workflow → Login accounts → Reset password, and give you a temporary password.' }[m];
+    $('g_name').hidden = m !== 'setup'; $('g_email').hidden = m === 'forgot'; $('g_pw').hidden = m === 'forgot'; $('g_pw2').hidden = m !== 'setup';
+    $('pw').autocomplete = m === 'in' ? 'current-password' : 'new-password';
+    $('b').hidden = m === 'forgot'; $('b').textContent = m === 'setup' ? 'Create owner account' : 'Sign in';
+    $('l_mode').textContent = m === 'in' ? '' : 'Back to sign in'; $('l_mode').hidden = m === 'in';
+    $('l_forgot').hidden = m !== 'in'; say('');
+  };
+  $('l_mode').onclick = e => { e.preventDefault(); setMode('in'); };
+  $('l_forgot').onclick = e => { e.preventDefault(); setMode('forgot'); };
+  $('l_mode').hidden = true;
+  sb.rpc('lg_setup_needed').then(({ data }) => { if (data === true) setMode('setup'); });
+  sb.auth.getSession().then(({ data }) => { if (data.session) location.replace('./'); });
+  $('f').onsubmit = async e => {
+    e.preventDefault();
+    const email = $('email').value.trim().toLowerCase(), pw = $('pw').value, pw2 = $('pw2').value;
+    $('b').disabled = true;
+    try {
+      if (mode === 'setup') {
+        const name = $('name').value.trim();
+        if (!name) return say('Enter your name.'); if (pw.length < 10) return say('Use at least 10 characters.'); if (pw !== pw2) return say('The two passwords differ.');
+        const { error } = await sb.auth.signUp({ email, password: pw, options: { data: { name } } });
+        if (error) return say(error.message);
+        const r = await sb.auth.signInWithPassword({ email, password: pw });
+        if (r.error) return say('That email is not the owner email for this LabelGuard. Ask whoever set it up.');
+        location.replace('./');
+      } else {
+        const { error } = await sb.auth.signInWithPassword({ email, password: pw });
+        if (error) return say(/confirm/i.test(error.message) ? 'This account has not been approved. Ask a LabelGuard admin to create your account.' : 'Wrong email or password.');
+        location.replace('./');
+      }
+    } catch (x) { say('Could not reach the service. Check your internet connection.'); }
+    finally { $('b').disabled = false; }
+  };
+}
+</script>
+</body>
+</html>

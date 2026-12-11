@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LabelGuard</title>
+<meta name="claude:search" content="A shared label-compliance workspace for packaged food artworks. Teams upload pack artwork, the scanner reads it and checks nutrition arithmetic, %RDA, claims, ingredients, allergens and mandatory declarations against an editable regulatory library, and scores readiness. NPD, artwork, QC, regulatory and packaging teams then vote to approve each version before release, and print files can be checked against released versions. Styled like an engineering datasheet in cobalt and white.">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1240e0">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: exact, calm, regulatory — a lab datasheet, not a marketing page.
+   IDEA: an engineering datasheet for each pack: title strip, numbered panels, a verdict dial.
+   PICTURE: the approval pipeline board on the dashboard; the score dial + findings ledger on each artwork.
+   COLOUR and TYPE: cobalt title strip, white sheet, black ink, pale cobalt zones; Space Grotesk 600 + Inter.
+   LAYOUT: narrow strip, dense grid of panels sharing one baseline; stacks below 760px. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b0d14,#e8ebf5);--mute:light-dark(#545b6e,#9aa3bb);--zone:light-dark(#eef2ff,#121a33);--line:light-dark(#d5dbef,#25304f);--co:#1240e0;--co2:light-dark(#0b2fae,#6f8cff);--crit:light-dark(#c4122f,#ff6b7f);--maj:light-dark(#b45309,#f5a524);--min:light-dark(#4b5fbf,#8fa2ff);--ok:light-dark(#0f7a3d,#4ade80);--card:light-dark(#ffffff,#0f1428)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.dsp{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;letter-spacing:-.01em;margin:0}
+h1{font-size:clamp(26px,3.4vw,40px);line-height:1.05;text-wrap:balance}h2{font-size:22px;line-height:1.15}h3{font-size:16px}
+a{color:var(--co2)}button,input,select,textarea{font:inherit;color:inherit}
+input,select,textarea{font-size:16px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:9px 10px;width:100%}
+textarea{min-height:90px;resize:vertical}input[type=checkbox]{width:18px;height:18px;accent-color:var(--co)}
+:focus-visible{outline:3px solid var(--co);outline-offset:2px}
+.btn{min-height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:8px;text-decoration:none;color:var(--ink)}
+.btn.pri{background:var(--co);border-color:var(--co);color:#fff}.btn.ok{background:var(--ok);border-color:var(--ok);color:#fff}.btn.bad{background:var(--crit);border-color:var(--crit);color:#fff}
+.btn.sm{min-height:34px;padding:0 10px;font-size:13px}.btn:disabled{opacity:.45;cursor:not-allowed}
+.mute{color:var(--mute)}.sm{font-size:13px}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:3px 9px;border-radius:99px;border:1px solid currentColor;white-space:nowrap}
+.critical{color:var(--crit)}.major{color:var(--maj)}.minor{color:var(--min)}.info{color:var(--mute)}.okc{color:var(--ok)}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px}
+.zone{background:var(--zone);border-radius:10px;padding:16px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;color:var(--mute);font-weight:600}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font-size:12px}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px);max-width:1320px;margin:0 auto}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute);font-size:12px}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<style>
+.strip{background:var(--co);color:#fff}
+.strip .in{max-width:1320px;margin:0 auto;padding:12px max(4vw,16px);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.brand{font-family:"Space Grotesk";font-weight:700;font-size:19px;display:flex;gap:9px;align-items:center;color:#fff;text-decoration:none}
+.nav{display:flex;gap:4px;flex-wrap:wrap;margin-inline-start:auto}
+.nav a{color:#fff;text-decoration:none;padding:9px 12px;border-radius:6px;font-weight:500;font-size:14px;min-height:40px;display:inline-flex;align-items:center}
+.nav a[aria-current=page]{background:rgba(255,255,255,.18)}
+.me{font-size:13px;opacity:.9}
+#note{display:none;background:var(--zone);border-bottom:1px solid var(--line)}#note .in{max-width:1320px;margin:0 auto;padding:10px max(4vw,16px);font-size:14px}
+</style>
+<header class="strip"><div class="in">
+  <a class="brand" href="#dashboard"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect x="3" y="2" width="20" height="22" rx="3" fill="none" stroke="#fff" stroke-width="2"/><path d="M7 9h12M7 13h8" stroke="#fff" stroke-width="2"/><path d="M12 18.5l2.4 2.4 4.6-5" stroke="#fff" stroke-width="2.4" fill="none"/></svg>LabelGuard</a>
+  <span class="me" id="me"></span>
+  <nav class="nav" id="nav">
+    <a href="#dashboard">Dashboard</a><a href="#new">New artwork</a><a href="#library">Regulatory library</a><a href="#team">Team &amp; workflow</a><a href="#verify">Verify print file</a><a href="#guide">How it works</a>
+  </nav>
+</div></header>
+<div id="note"><div class="in" id="notein"></div></div>
+<style>
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.kpi{padding:16px;border-inline-end:1px solid var(--line);position:relative;background:var(--card)}.kpi:last-child{border:0}
+.kpi b{display:block;font-family:"Space Grotesk";font-size:clamp(28px,4vw,44px);line-height:1}
+.kpi span{font-size:13px;color:var(--mute)}
+.kpi::after{content:"";position:absolute;inset:auto 0 0 0;height:4px;background:var(--c,var(--line))}
+@media(max-width:760px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{border-bottom:1px solid var(--line)}}
+.dots{display:flex;gap:4px}.dot{width:12px;height:12px;border-radius:3px;background:var(--line)}.dot.a{background:var(--ok)}.dot.c{background:var(--maj)}.dot.r{background:var(--crit)}
+.st{font-weight:600;font-size:13px;white-space:nowrap}
+.st-ready,.st-released{color:var(--ok)}.st-changes,.st-blocked{color:var(--maj)}.st-rejected{color:var(--crit)}.st-draft{color:var(--mute)}.st-review{color:var(--co2)}
+.lnk{font-weight:600;text-decoration:none;color:var(--ink)}.lnk:hover{color:var(--co2)}
+.grid2{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:20px;align-items:start}
+@media(max-width:900px){.grid2{grid-template-columns:minmax(0,1fr)}}
+.pages{display:grid;gap:10px}.pages img{width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;cursor:zoom-in}
+.tabs{display:flex;gap:2px;border-bottom:2px solid var(--line);margin-bottom:16px;overflow-x:auto}
+.tabs button{border:0;background:none;padding:10px 14px;min-height:44px;font-weight:600;color:var(--mute);cursor:pointer;border-bottom:3px solid transparent;margin-bottom:-2px;white-space:nowrap}
+.tabs button[aria-selected=true]{color:var(--ink);border-color:var(--co)}
+.fnd{border:1px solid var(--line);border-inline-start:5px solid var(--sc);border-radius:8px;padding:12px 14px;margin-bottom:10px;background:var(--card)}
+.fnd.waived{opacity:.6}.fnd h4{margin:4px 0;font-size:15px;font-weight:600}
+.fnd .ref{font-size:12px;color:var(--mute)}
+.verdict{display:flex;gap:18px;align-items:center}
+.fld{display:grid;gap:4px}.fld label{font-size:13px;font-weight:600;color:var(--mute)}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.form .wide{grid-column:1/-1}
+.ntab input{padding:6px 7px;font-size:14px;min-height:36px}.ntab td{padding:4px}
+.dept{border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.dept.done{border-color:var(--ok)}
+.vote{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;padding:6px 0;border-top:1px dashed var(--line)}
+.vote.bad{text-decoration:line-through;opacity:.6}
+.modal{position:fixed;inset:0;background:rgba(5,8,20,.55);display:flex;align-items:flex-start;justify-content:center;padding:4vh 12px;z-index:9;overflow-y:auto}
+.modal .box{background:var(--bg);border-radius:12px;max-width:760px;width:100%;padding:22px;border:1px solid var(--line)}
+.modal img{max-width:100%}
+.sub{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0}
+.sub button{min-height:38px;border:1px solid var(--line);background:var(--card);border-radius:99px;padding:0 14px;cursor:pointer;font-weight:500;font-size:14px}
+.sub button[aria-pressed=true]{background:var(--co);color:#fff;border-color:var(--co)}
+.prog{height:6px;background:var(--line);border-radius:3px;overflow:hidden}.prog i{display:block;height:100%;background:var(--co);width:0;transition:width .3s}
+.empty{padding:28px;text-align:center;color:var(--mute);border:1px dashed var(--line);border-radius:10px}
+.drop{border:2px dashed var(--line);border-radius:10px;padding:26px;text-align:center}
+</style>
+<main id="view" class="band"><p class="mute">Loading LabelGuard…</p></main>
+<script src="config.js"></script>
+<script src="supabase.js"></script>
+<script src="platform.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
