@@ -1,6 +1,6 @@
 {
-  "name": "LabelGuard — artwork approvals",
-  "short_name": "LabelGuard",
+  "name": "Compliant — artwork approvals",
+  "short_name": "Compliant",
   "description": "Packaging artwork compliance checks and team approvals.",
   "start_url": "./",
   "scope": "./",

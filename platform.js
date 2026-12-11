@@ -1,11 +1,11 @@
-/* LabelGuard platform layer for the free hosted version (Supabase backend + any static web host).
+/* Compliant platform layer for the free hosted version (Supabase backend + any static web host).
    Gives the app the same API it uses inside Claude: database, user, AI reading, file uploads. */
 (function () {
   'use strict';
   const C = window.LG_CONFIG || {};
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   if (!C.supabaseUrl || /YOUR-PROJECT/.test(C.supabaseUrl) || !C.supabaseAnonKey || /PASTE/.test(C.supabaseAnonKey)) {
-    document.addEventListener('DOMContentLoaded', () => { document.getElementById('view').innerHTML = '<div class="empty">LabelGuard is not connected to its database yet. Open <b>config.js</b> and paste your Supabase Project URL and anon key (see START-HERE.html).</div>'; });
+    document.addEventListener('DOMContentLoaded', () => { document.getElementById('view').innerHTML = '<div class="empty">Compliant is not connected to its database yet. Open <b>config.js</b> and paste your Supabase Project URL and anon key (see START-HERE.html).</div>'; });
     window.claude = { use: async () => null }; return;
   }
   const sb = window.supabase.createClient(C.supabaseUrl, C.supabaseAnonKey, { auth: { persistSession: true, autoRefreshToken: true } });
@@ -201,7 +201,7 @@
     if (me.mustChange) changePassword(true);
     nav.querySelector('#lg_out').onclick = e => { e.preventDefault(); signOut(); };
     if (LV[me.level] < 1) {
-      document.getElementById('view').innerHTML = `<div class="empty" style="max-width:560px;margin:40px auto"><h2>${me.level === 'disabled' ? 'This account is switched off' : 'Waiting for approval'}</h2><p>${me.level === 'disabled' ? 'Ask a LabelGuard admin if you need access again.' : 'Your account <b>' + esc(me.email) + '</b> was created. A LabelGuard admin (Regulatory) must approve it before you can see artworks. Ask them to open <i>Team &amp; workflow → Login accounts</i>.'}</p><button class="btn" id="lg_re">Check again</button></div>`;
+      document.getElementById('view').innerHTML = `<div class="empty" style="max-width:560px;margin:40px auto"><h2>${me.level === 'disabled' ? 'This account is switched off' : 'Waiting for approval'}</h2><p>${me.level === 'disabled' ? 'Ask a Compliant admin if you need access again.' : 'Your account <b>' + esc(me.email) + '</b> was created. A Compliant admin (Regulatory) must approve it before you can see artworks. Ask them to open <i>Team &amp; workflow → Login accounts</i>.'}</p><button class="btn" id="lg_re">Check again</button></div>`;
       document.getElementById('lg_re').onclick = () => location.reload();
     }
   }
@@ -246,7 +246,7 @@
       for (let from = 0; ; from += 1000) { const { data, error } = await sb.from('audit').select('*').order('seq').range(from, from + 999); if (error) { msg(error.message); return; } rows = rows.concat(data); if (data.length < 1000) break; }
       const names = {}; list.forEach(u => names[u.id] = u.name);
       const csv = 'seq,at,user,action,path,content_sha256\n' + rows.map(r => [r.seq, r.at, JSON.stringify(names[r.uid] || r.uid || 'system'), JSON.stringify(r.action), JSON.stringify(r.path || ''), r.hash || ''].join(',')).join('\n');
-      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'labelguard-audit.csv'; document.body.appendChild(a); a.click(); a.remove(); msg('');
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'compliant-audit.csv'; document.body.appendChild(a); a.click(); a.remove(); msg('');
     };
   }
 
@@ -270,7 +270,7 @@
       ['rda', 'claims', 'terms', 'mandatory', 'allergens', 'ingredients', 'watch'].forEach(k => (seed[k] || []).forEach(e => rows.push({ path: k + '/' + e.id, parent: k, data: e })));
       if (seed.config) rows.push({ path: 'config/workflow', parent: 'config', data: seed.config });
       for (let i = 0; i < rows.length; i += 50) { const { error } = await sb.from('docs').upsert(rows.slice(i, i + 50), { onConflict: 'path', ignoreDuplicates: true }); if (error) throw error; }
-      console.log('LabelGuard: starter library loaded (' + rows.length + ' entries)');
+      console.log('Compliant: starter library loaded (' + rows.length + ' entries)');
     } catch (e) { console.warn('Library seeding failed', e); }
   }, () => { });
 

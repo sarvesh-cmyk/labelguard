@@ -44,7 +44,7 @@ async function boot() {
   window.addEventListener('hashchange', () => { S.dirty = false; route(); });
   route();
   const C = window.claude;
-  if (!C || !C.use) { note('Shared storage is not available in this view. Open LabelGuard from its claude.ai link while signed in.'); return; }
+  if (!C || !C.use) { note('Shared storage is not available in this view. Open Compliant from its claude.ai link while signed in.'); return; }
   const [db, user] = await Promise.all([C.use('db'), C.use('user')]);
   S.db = db; S.user = user;
   C.use('sample').then(s => { S.sample = s; schedule(); });
@@ -572,7 +572,7 @@ function tabFindings(el, aw, ver, C, locked) {
   const rk = aw.id + ':' + ver.v, RS = READING[rk];
   const banner = RS && RS.busy ? `<div class="zone" style="margin-bottom:12px"><b>Reading the artwork…</b> <span class="sm" id="readstep" data-key="${esc(rk)}">${esc(RS.step || '')}</span><div class="sm mute">Takes 1–3 minutes. Keep this tab open; you can look at other tabs meanwhile.</div></div>`
     : RS && RS.error ? `<div class="zone" style="margin-bottom:12px;border-inline-start:5px solid var(--crit)"><b class="critical">Reading stopped.</b> <span class="sm">${esc(RS.error)}</span>${RS.step ? `<div class="sm mute">Last step: ${esc(RS.step)}</div>` : ''}<div class="row" style="margin-top:8px"><button class="btn sm" id="scan2">Try again</button></div></div>`
-    : (!S.sample && !locked ? '<div class="zone sm" style="margin-bottom:12px">Automatic reading is not available in this view. Open LabelGuard in Claude (signed in), reload the page and click <b>Allow</b> if Claude asks for permission.</div>' : '')
+    : (!S.sample && !locked ? '<div class="zone sm" style="margin-bottom:12px">Automatic reading is not available in this view. Open Compliant in Claude (signed in), reload the page and click <b>Allow</b> if Claude asks for permission.</div>' : '')
     + (ver.lastRead && ver.lastRead.ok === false && !RS ? `<div class="zone sm" style="margin-bottom:12px">The last reading attempt (${fmtD(ver.lastRead.at)}) stopped: ${esc(ver.lastRead.error || '')}</div>` : '')
     + (ver.extracted && ver.extracted.readWith && (ver.extracted.readWith.problems || []).length ? `<div class="zone sm" style="margin-bottom:12px">Some sections could not be read (${esc(ver.extracted.readWith.problems.join('; '))}). Results may have extra “Needs a human check” notes.</div>` : '');
   if (!ver.extracted) { el.innerHTML = banner + `<div class="empty">This version has not been read yet. ${S.sample && !(RS && RS.busy) ? '<button class="btn pri" id="scan">Read artwork with Claude</button> or ' : ''}enter the label data in the <b>Label data</b> tab.</div>`; const b = $('#scan', el) || $('#scan2', el); if (b) b.onclick = () => rescan(aw, ver); const b2 = $('#scan2', el); if (b2) b2.onclick = () => rescan(aw, ver); return; }
@@ -887,7 +887,7 @@ function viewVerify(v) {
 
 /* ---------- guide ---------- */
 function viewGuide(v) {
-  v.innerHTML = `<h1>How LabelGuard works</h1><div class="grid2" style="margin-top:18px;align-items:start"><div>
+  v.innerHTML = `<h1>How Compliant works</h1><div class="grid2" style="margin-top:18px;align-items:start"><div>
   <h2>The flow</h2><ol style="padding-inline-start:20px"><li><b>Artwork / NPD uploads</b> the print-ready file. Each upload is a numbered version with a file fingerprint.</li><li><b>Claude reads the artwork</b> into structured label data (nutrition table, ingredients, claims, declarations). A person checks it on the Label data tab — the scanner is only as good as this reading.</li><li><b>The rule engine checks</b> it against the library: mandatory declarations, nutrition completeness, per-serve and %RDA arithmetic, energy vs macros, claim thresholds, restricted wording (FSSAI and ASCI), ingredient status, veg/non-veg consistency, allergens and company rules.</li><li><b>Each department votes</b> on that exact version and data. Votes go stale automatically if the data or version changes.</li><li><b>A Regulatory head releases</b> it once every required department has approved, no critical finding is open and the score meets the gate.</li><li><b>Before printing</b>, anyone verifies the printer's file against released fingerprints.</li></ol>
   <h2 style="margin-top:20px">Score</h2><p>Starts at 100. Each open finding deducts: critical 25, major 8, minor 3, info 0. Any open critical caps the score at 49. Regulatory can waive a finding with a written justification; waivers are recorded under their name and void if the data changes.</p></div>
   <div class="zone"><h2>Safeguards built in</h2><ul style="padding-inline-start:20px"><li>Votes, waivers and releases are written into each person's own record, which nobody else — the owner included — can alter.</li><li>A vote counts only if the voter is currently in that department, voted on this version, and the label data is unchanged since.</li><li>One department per person; the uploader cannot approve for other departments (configurable).</li><li>Regulatory and QC cannot approve while critical findings are open.</li><li>Library changes by non-heads are proposals until a head applies them; imported entries start unverified.</li><li>Released versions are locked; changes need a new version and fresh approvals.</li></ul>

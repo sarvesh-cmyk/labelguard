@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · LabelGuard</title>
+<title>Sign in · Compliant</title>
 <link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#1240e0"><link rel="icon" href="icon-192.png">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
 <style>
@@ -22,7 +22,7 @@ button{margin-top:18px;width:100%;min-height:46px;border:0;border-radius:6px;bac
 </style>
 </head>
 <body>
-<div class="strip">LabelGuard</div>
+<div class="strip">Compliant</div>
 <main>
 <form id="f" novalidate>
   <h1 id="t">Sign in</h1><p id="s">Packaging artwork compliance and approvals.</p>
@@ -46,8 +46,8 @@ button{margin-top:18px;width:100%;min-height:46px;border:0;border-radius:6px;bac
   let mode = 'in';
   const setMode = m => {
     mode = m;
-    $('t').textContent = { in: 'Sign in', setup: 'Set up LabelGuard', forgot: 'Forgot your password?' }[m];
-    $('s').textContent = { in: 'Packaging artwork compliance and approvals.', setup: 'First-time setup by the owner. Use the owner email this LabelGuard was set up for, and choose a password of at least 10 characters.', forgot: 'Ask a LabelGuard admin (Regulatory head) to reset it. They open Team & workflow → Login accounts → Reset password, and give you a temporary password.' }[m];
+    $('t').textContent = { in: 'Sign in', setup: 'Set up Compliant', forgot: 'Forgot your password?' }[m];
+    $('s').textContent = { in: 'Packaging artwork compliance and approvals.', setup: 'First-time setup by the owner. Use the owner email this Compliant was set up for, and choose a password of at least 10 characters.', forgot: 'Ask a Compliant admin (Regulatory head) to reset it. They open Team & workflow → Login accounts → Reset password, and give you a temporary password.' }[m];
     $('g_name').hidden = m !== 'setup'; $('g_email').hidden = m === 'forgot'; $('g_pw').hidden = m === 'forgot'; $('g_pw2').hidden = m !== 'setup';
     $('pw').autocomplete = m === 'in' ? 'current-password' : 'new-password';
     $('b').hidden = m === 'forgot'; $('b').textContent = m === 'setup' ? 'Create owner account' : 'Sign in';
@@ -70,11 +70,11 @@ button{margin-top:18px;width:100%;min-height:46px;border:0;border-radius:6px;bac
         const { error } = await sb.auth.signUp({ email, password: pw, options: { data: { name } } });
         if (error) return say(error.message);
         const r = await sb.auth.signInWithPassword({ email, password: pw });
-        if (r.error) return say('That email is not the owner email for this LabelGuard. Ask whoever set it up.');
+        if (r.error) return say('That email is not the owner email for this Compliant. Ask whoever set it up.');
         location.replace('./');
       } else {
         const { error } = await sb.auth.signInWithPassword({ email, password: pw });
-        if (error) return say(/confirm/i.test(error.message) ? 'This account has not been approved. Ask a LabelGuard admin to create your account.' : 'Wrong email or password.');
+        if (error) return say(/confirm/i.test(error.message) ? 'This account has not been approved. Ask a Compliant admin to create your account.' : 'Wrong email or password.');
         location.replace('./');
       }
     } catch (x) { say('Could not reach the service. Check your internet connection.'); }
