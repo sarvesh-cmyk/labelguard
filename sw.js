@@ -1,6 +1,6 @@
 // Compliant service worker: makes the site installable and keeps the app shell available.
 // Data is always fetched live; only the app's own files are cached.
-const CACHE = 'compliant-v5';
+const CACHE = 'compliant-v7';
 const SHELL = ['./', 'index.html', 'login.html', 'app.js', 'engine.js', 'platform.js', 'supabase.js', 'config.js', 'seed.json', 'manifest.webmanifest', 'icon-192.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });

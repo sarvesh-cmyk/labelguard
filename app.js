@@ -96,6 +96,9 @@ async function fillNames() {
   $$('.who[data-uid]').forEach(e => e.textContent = S.names[e.dataset.uid] || 'Someone');
 }
 
+const BUILD = 'v7 · 11 Dec 2026';
+document.addEventListener('DOMContentLoaded', () => { const n = document.getElementById('nav'); if (n && !document.getElementById('lgbuild')) { const b = document.createElement('span'); b.id = 'lgbuild'; b.className = 'sm'; b.style.cssText = 'margin-inline-start:auto;opacity:.75;align-self:center'; b.textContent = BUILD; n.appendChild(b); } });
+if (document.readyState !== 'loading') setTimeout(() => document.dispatchEvent(new Event('DOMContentLoaded')), 0);
 /* ---------- routing ---------- */
 function route(fromData) {
   const h = location.hash.slice(1) || 'dashboard';
@@ -106,7 +109,7 @@ function route(fromData) {
   const keepScroll = fromData ? window.scrollY : 0;
   try {
     if (h.startsWith('aw-')) viewArtwork(v, h.slice(3), fromData);
-    else ({ dashboard: viewDash, new: viewNew, library: viewLib, team: viewTeam, verify: viewVerify, guide: viewGuide }[h] || viewDash)(v, fromData);
+    else ({ dashboard: viewDash, new: viewNew, library: viewLib, team: viewTeam, verify: viewVerify, guide: viewGuide, claims: viewClaims }[h] || viewDash)(v, fromData);
   } catch (e) { console.error(e); v.innerHTML = `<div class="empty">Something went wrong drawing this page: ${esc(e.message)}</div>`; }
   if (fromData) window.scrollTo(0, keepScroll);
   fillNames();
@@ -345,12 +348,12 @@ async function readArtwork(sources, aw, progress) {
 async function readWithoutAI(sources, aw, progress) {
   progress = progress || (() => { });
   const R = await renderSources(sources, progress);
-  let text = R.text, ocr = false, ocrText = '';
+  let text = R.text, ocr = false, ocrText = ''; const bigLines = [];
   const marks = { veg: 0, nonveg: 0 };
   // Veg / non-veg mark: look for the square outline with a filled shape inside, by colour.
   for (let i = 0; i < R.tiles.length; i++) {
     progress(`Looking for the veg / non-veg mark (${i + 1} of ${R.tiles.length})…`);
-    try { const c = await blobCanvas(R.tiles[i].blob, 900); const m = findFoodMarks(c); marks.veg += m.veg; marks.nonveg += m.nonveg; c.width = c.height = 0; } catch (e) { }
+    try { const c = await blobCanvas(R.tiles[i].blob, 1400); const m = findFoodMarks(c); marks.veg += m.veg; marks.nonveg += m.nonveg; c.width = c.height = 0; } catch (e) { }
   }
   if (text.replace(/\s+/g, '').length < 300 && R.tiles.length) {
     progress('Loading the text recogniser (first time takes a minute)…');
@@ -364,12 +367,34 @@ async function readWithoutAI(sources, aw, progress) {
         for (const deg of [0, 90, 270]) {
           if (best && best.conf >= 45) break;           // readable upright: skip the slower turned attempts
           pass = deg ? ` (turned ${deg}°)` : '';
-          const { data } = await worker.recognize(prepForOcr(base, deg));
+          const prep = prepForOcr(base, deg);
+          const { data } = await worker.recognize(prep);
           const conf = data.confidence || 0, t = (data.text || '').trim();
-          if (!best || conf > best.conf + 5) best = { conf, t };
+          if (!deg) (data.lines || []).forEach(l => { const tx = (l.text || '').trim(); if (l.bbox && /[A-Za-z]{3}/.test(tx) && l.confidence > 50) bigLines.push({ tile: i, t: tx, h: (l.bbox.y1 - l.bbox.y0) / prep.width, w: (l.bbox.x1 - l.bbox.x0) / prep.width, y: l.bbox.y0 / prep.width }); });
+          if (!best || conf > best.conf + 5) best = { conf, t, deg, prep };
         }
-        if (best && best.conf >= 35) ocrText += '\n' + best.t;
+        if (best && best.conf >= 35) {
+          ocrText += '\n' + best.t;
+          if (/nutrition|per\s*serv|%\s*rda|per\s*100/i.test(best.t)) {   // tables read better as one block: add a second reading of this section
+            pass = ' (table)';
+            await worker.setParameters({ tessedit_pageseg_mode: '6' });
+            try { const { data } = await worker.recognize(best.prep); ocrText += '\n' + (data.text || ''); } finally { await worker.setParameters({ tessedit_pageseg_mode: '3' }); }
+          }
+        }
         base.width = base.height = 0;
+      }
+      // Whole-page pass for big light text on coloured panels (product names, front-of-pack claims):
+      // negative image + local thresholding, at page size so large letters stay whole.
+      await worker.setParameters({ tessedit_pageseg_mode: '3', thresholding_method: '2' });
+      for (let k = 0; k < R.overview.length; k++) {
+        pass = ' (page ' + (k + 1) + ', large text)';
+        try {
+          const pc = await blobCanvas(R.overview[k], 1600), prep = prepForOcr(pc, 0, true, true);
+          const { data } = await worker.recognize(prep);
+          if ((data.confidence || 0) >= 45 && data.text) ocrText += '\n' + data.text.trim();
+          (data.lines || []).forEach(l => { const tx = (l.text || '').trim(); if (l.bbox && /[A-Za-z]{3}/.test(tx) && l.confidence > 60) bigLines.push({ tile: 'p' + k, t: tx, h: (l.bbox.y1 - l.bbox.y0) / prep.width, w: (l.bbox.x1 - l.bbox.x0) / prep.width, y: l.bbox.y0 / prep.width }); });
+          pc.width = pc.height = 0;
+        } catch (e) { }
       }
     } finally { await worker.terminate(); }
     text += ocrText; ocr = true;
@@ -378,6 +403,15 @@ async function readWithoutAI(sources, aw, progress) {
   progress('Working out the label details…');
   const x = cleanExtract(E.parseLabelText(text, { name: aw.name, physicalState: aw.physicalState, ocr }));
   let unr = (x.unreadable || []).slice();
+  if (!x.productName && bigLines.length) {   // the product name is usually the biggest text on the pack
+    const skip = /nutrition|ingredient|information|serving|per\s*serve|net\s*w|mrp|batch|customer|manufactured|marketed|www\.|\.com|clinically|proven|daily/i;
+    const cand = bigLines.filter(l => l.w > l.h * 2 && !skip.test(l.t) && !/trademark|registration|registered/i.test(l.t) && l.t.replace(/[^A-Za-z]/g, '').length >= 4).sort((a, b) => b.h - a.h);
+    if (cand.length) {
+      const top = cand[0], same = cand.filter(l => l.tile === top.tile && l.h >= top.h * 0.75 && Math.abs(l.y - top.y) < top.h * 3).sort((a, b) => a.y - b.y);
+      const nm = same.map(l => l.t.replace(/[^A-Za-z0-9&+'\- ]/g, '').trim()).join(' ').replace(/\s+/g, ' ').trim();
+      if (nm.length >= 4) x.productName = nm.replace(/\b([A-Z])([A-Z]+)\b/g, (m, a, b) => a + b.toLowerCase());
+    }
+  }
   if (!x.productName) {   // built-in reader can't judge the brand name on the front; the file name usually carries it
     const nm = sources.map(s => String(s.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/\d{8,14}/g, ' ').replace(/[_]+/g, ' ').replace(/\b(front|back|side|f|b|fop|bop|final|artwork|aw|v\d+)\b/gi, ' ').replace(/[\s\-]+$/g, '').replace(/\s+/g, ' ').trim()).find(t => t.length >= 3);
     if (nm) x.productName = nm;
@@ -387,7 +421,7 @@ async function readWithoutAI(sources, aw, progress) {
   if (marks.veg && !marks.nonveg) { x.vegMark = 'veg'; unr = unr.filter(k => k !== 'vegMark'); }
   else if (marks.nonveg && !marks.veg) { x.vegMark = 'nonveg'; unr = unr.filter(k => k !== 'vegMark'); }
   // The FSSAI logo carries the word "fssai" on its own; the licence line has "FSSAI Lic. No." with it.
-  if (/(^|\n)[^a-z0-9\n]{0,4}fssai[^a-z0-9\n]{0,4}(\n|$)/i.test(ocrText) || /(^|\n)\s*fssai\s*(\n|$)/.test(text)) { x.fssaiLogo = 'yes'; unr = unr.filter(k => k !== 'fssaiLogo'); }
+  if (/(^|\n)[^a-z0-9\n]{0,4}fssai[^a-z0-9\n]{0,4}(\n|$)/i.test(ocrText) || /(^|[^A-Za-z])(?!FSSAI\b)[fFIlJj|]?[sS]{1,2}[aA][iIl1!\]|](?=\s*(?:LIC|Lic|lic)\b)/.test(ocrText) || /(^|\n)\s*fssai\s*(\n|$)/.test(text)) { x.fssaiLogo = 'yes'; unr = unr.filter(k => k !== 'fssaiLogo'); }
   x.unreadable = unr;
   x.source = 'built-in reader'; if (!x.allText) x.allText = text.slice(0, 30000);
   x.readWith = { method: ocr ? 'built-in (text recognition)' : 'built-in (file text)', textLayer: !ocr, sections: R.tiles.length, sectionsRead: R.tiles.length, marks, problems: [] };
@@ -399,8 +433,8 @@ async function blobCanvas(blob, maxSide) {
   const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height); return c;
 }
 /* Grey, contrast-stretched, enlarged if small, optionally turned — gives the recogniser a cleaner page. */
-function prepForOcr(src, deg) {
-  const up = Math.max(src.width, src.height) < 1600 ? 2 : 1;
+function prepForOcr(src, deg, invert, noUp) {
+  const up = !noUp && Math.max(src.width, src.height) < 1600 ? 2 : 1;
   const w = src.width * up, h = src.height * up, side = deg % 180 ? [h, w] : [w, h];
   const c = document.createElement('canvas'); c.width = side[0]; c.height = side[1];
   const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
@@ -408,9 +442,18 @@ function prepForOcr(src, deg) {
   const d = g.getImageData(0, 0, c.width, c.height), a = d.data; let lo = 255, hi = 0; const L = new Uint8Array(a.length / 4);
   for (let i = 0, j = 0; i < a.length; i += 4, j++) { const v = (a[i] * 299 + a[i + 1] * 587 + a[i + 2] * 114) / 1000 | 0; L[j] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
   let dark = 0; for (let j = 0; j < L.length; j++) if (L[j] < 128) dark++;
-  const inv = dark > L.length * 0.55;                    // mostly dark background → light text: flip it
+  const inv = invert ? !(dark > L.length * 0.55) : dark > L.length * 0.55;                    // mostly dark background → light text: flip it
   const span = Math.max(1, hi - lo);
-  for (let i = 0, j = 0; i < a.length; i += 4, j++) { let v = (L[j] - lo) * 255 / span; if (inv) v = 255 - v; a[i] = a[i + 1] = a[i + 2] = v; }
+  const W = c.width, H = c.height, V = new Uint8Array(W * H);
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { let v = (L[j] - lo) * 255 / span; if (inv) v = 255 - v; V[j] = v; }
+  // erase table rules and box lines (long straight dark runs) — they make the reader skip whole columns
+  const minH = Math.max(60, W * 0.15 | 0), minV = Math.max(60, H * 0.12 | 0), kill = new Uint8Array(W * H);
+  const hist = new Uint32Array(256); for (let j = 0; j < V.length; j++) hist[V[j] | 0]++;
+  let med = 0; for (let acc = 0; med < 255 && (acc += hist[med]) < V.length / 2; med++);
+  const cut = invert || med < 120 ? -1 : Math.min(160, med - 60);   // only on light backgrounds; never on the negative pass
+  for (let y = 0; y < H; y++) { let s = -1; for (let x = 0; x <= W; x++) { const dk = x < W && V[y * W + x] < cut; if (dk && s < 0) s = x; else if (!dk && s >= 0) { if (x - s >= minH) for (let k = s; k < x; k++) kill[y * W + k] = 1; s = -1; } } }
+  for (let x = 0; x < W; x++) { let s = -1; for (let y = 0; y <= H; y++) { const dk = y < H && V[y * W + x] < cut; if (dk && s < 0) s = y; else if (!dk && s >= 0) { if (y - s >= minV) for (let k = s; k < y; k++) kill[k * W + x] = 1; s = -1; } } }
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { const v = kill[j] ? 255 : V[j]; a[i] = a[i + 1] = a[i + 2] = v; }
   g.putImageData(d, 0, 0); return c;
 }
 /* Finds the FSSAI veg mark (green square outline with a green filled circle) and non-veg mark
@@ -427,6 +470,18 @@ function findFoodMarks(c) {
       while (st.length) { const q = st.pop(), x = q % W, y = (q / W) | 0; cnt++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
         for (const r of [q - 1, q + 1, q - W, q + W]) { if (r < 0 || r >= W * H || lab[r]) continue; if ((r % W) - x > 1 || x - (r % W) > 1) continue; if (test(a[r * 4], a[r * 4 + 1], a[r * 4 + 2])) { lab[r] = n; st.push(r); } } }
       const w = x1 - x0 + 1, h = y1 - y0 + 1; if (w >= 4 && h >= 4 && w < W * 0.5) comps.push({ cnt, x0, y0, w, h, fill: cnt / (w * h), cx: x0 + w / 2, cy: y0 + h / 2 });
+    }
+    // printed marks often have a coloured dot inside a light square whose frame is grey or thin: find the dot, then the frame
+    const lum = (x, y) => { const q = (y * W + x) * 4; return (a[q] * 299 + a[q + 1] * 587 + a[q + 2] * 114) / 1000; };
+    for (const o of comps) {
+      if (o.w < 8 || o.h / o.w < 0.8 || o.h / o.w > 1.25 || o.fill < 0.6 || o.fill > 0.9) continue;
+      const cx = Math.round(o.cx), cy = Math.round(o.cy), rr = o.w / 2; let ringOk = 0, ringL = 0, d = [];
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const x = Math.round(cx + dx * rr * 1.35), y = Math.round(cy + dy * rr * 1.35); if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        const L0 = lum(x, y); if (L0 > 170) { ringOk++; ringL += L0; }
+        for (let t = rr * 1.5; t < rr * 3.2; t++) { const x2 = Math.round(cx + dx * t), y2 = Math.round(cy + dy * t); if (x2 < 0 || y2 < 0 || x2 >= W || y2 >= H) break; if (lum(x2, y2) < L0 - 45) { d.push(t); break; } }
+      }
+      if (ringOk === 4 && d.length === 4 && Math.max(...d) / Math.min(...d) < 1.35 && !comps.some(i => i !== o && i.x0 < o.x0 && i.x0 + i.w > o.x0 + o.w && i.y0 < o.y0 && i.y0 + i.h > o.y0 + o.h)) out[kind]++;
     }
     for (const o of comps) {
       if (o.w < 12 || o.h / o.w < 0.85 || o.h / o.w > 1.18 || o.fill < 0.1 || o.fill > 0.55) continue;   // a square outline
@@ -523,7 +578,7 @@ function cleanExtract(x) {
     unreadable: arr(x.unreadable).map(String).slice(0, 30),
     netQuantity: str(x.netQuantity), mrp: str(x.mrp), consumerCare: str(x.consumerCare), manufacturerAddress: str(x.manufacturerAddress),
     mfgDate: str(x.mfgDate), bestBefore: str(x.bestBefore), batch: str(x.batch), countryOfOrigin: str(x.countryOfOrigin), storage: str(x.storage), instructions: str(x.instructions),
-    claims: arr(x.claims).map(String).slice(0, 80), logos: arr(x.logos).map(String).slice(0, 40), warnings: arr(x.warnings).map(String).slice(0, 40),
+    claims: arr(x.claims).map(String).slice(0, 80), logos: arr(x.logos).map(String).slice(0, 40), warnings: arr(x.warnings).map(String).slice(0, 40), ...(arr(x.labelIssues).length ? { labelIssues: arr(x.labelIssues).map(String).slice(0, 10) } : {}),
     allText: x.allText == null ? '' : String(x.allText).slice(0, 30000), uncertain: arr(x.uncertain).map(String).slice(0, 40),
     skuOrCode: str(x.skuOrCode), gtin: x.gtin == null ? null : String(x.gtin).replace(/[^0-9]/g, '').slice(0, 14) || null,
     suggest: { category: str(x.suggest?.category), packFormat: PACKS.includes(x.suggest?.packFormat) ? x.suggest.packFormat : null, imported: !!x.suggest?.imported },
@@ -693,11 +748,41 @@ async function newVersion(aw, latest, files) {
   } catch (e) { toast(e.code ? dbErr(e) : e.message, true); }
 }
 
+function suggestHtml(f) {
+  if (!(f.suggest || []).length) return '';
+  return `<details class="sm" style="margin-top:6px" open><summary><b>What could work instead</b></summary><ul style="margin:4px 0 0 18px;padding:0">${f.suggest.map(s => `<li><b>${esc(s.text)}</b>${s.when ? ` <span class="mute">— ${esc(s.when)}</span>` : ''}</li>`).join('')}</ul></details>`;
+}
+function viewClaims(v) {
+  const aws = S.artworks.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  v.innerHTML = `<h1>Claim checker</h1>
+   <p class="mute">Type or paste any line you plan to print — a claim, tagline or front-of-pack callout, one per line. Each line is checked against the regulatory library, and where it does not fit you get wording that can work instead. Suggestions are a starting point: the regulatory team still signs off.</p>
+   <div class="zone"><label class="sm" for="cc_txt">Lines to check</label>
+    <textarea id="cc_txt" rows="5" style="width:100%" placeholder="Probiotic enriched&#10;Clinically proven ingredients&#10;High in fibre"></textarea>
+    <div class="row" style="margin-top:8px"><label class="sm">Check nutrition claims against <select id="cc_aw"><option value="">no artwork (wording only)</option>${aws.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')}</select></label>
+    <button class="btn pri" id="cc_go">Check</button></div></div>
+   <div id="cc_out" style="margin-top:14px"></div>`;
+  $('#cc_go', v).onclick = async () => {
+    const lines = $('#cc_txt', v).value.split(/\n+/).map(l => l.trim()).filter(Boolean).slice(0, 40);
+    const out = $('#cc_out', v); if (!lines.length) { out.innerHTML = '<p class="mute">Type at least one line.</p>'; return; }
+    let ex = {}; const awId = $('#cc_aw', v).value;
+    if (awId && S.db) { try { const aw = S.artworks.find(a => a.id === awId); const d = await S.db.doc(`artworks/${awId}/versions/v${aw.currentV || 1}`).get(); const vd = d.exists ? d.data() : null; if (vd && vd.extracted) ex = { nutrition: vd.extracted.nutrition || [], physicalState: vd.extracted.physicalState || aw.physicalState, servingSize: vd.extracted.servingSize }; } catch (e) { } }
+    out.innerHTML = lines.map(l => {
+      const r = E.checkLine(l, S.lib, ex), real = r.findings.filter(f => f.id !== 'claim:unknown');
+      const unk = r.findings.find(f => f.id === 'claim:unknown');
+      const rw = [].concat(...real.map(f => f.rewrites || []));
+      return `<article class="fnd" style="--sc:var(--${r.ok ? (unk ? 'line' : 'ok') : 'crit'})"><h4>“${esc(l)}”</h4>
+        <div class="sm"><b class="${r.ok ? 'okc' : 'critical'}">${r.ok ? (unk ? 'No rule against it — but it is not a standard claim: keep substantiation on file.' : 'Fits the library rules.') : 'Does not fit as written.'}</b></div>
+        ${real.map(f => `<div style="margin-top:8px"><span class="chip ${f.severity}">${SEVL[f.severity]}</span> <b>${esc(f.title)}</b>${f.detail ? `<div class="sm">${esc(f.detail)}</div>` : ''}<div class="ref">${esc(f.ref || '')}</div>${suggestHtml(f)}</div>`).join('')}
+        ${rw.length ? `<div class="zone sm" style="margin-top:8px"><b>Rewritten line${rw.length > 1 ? 's' : ''} to consider:</b><ul style="margin:4px 0 0 18px;padding:0">${rw.map(w => `<li>“${esc(w.text)}”${w.when ? ` <span class="mute">— ${esc(w.when)}</span>` : ''}</li>`).join('')}</ul></div>` : ''}
+      </article>`;
+    }).join('');
+  };
+}
 function tabFindings(el, aw, ver, C, locked) {
   const rk = aw.id + ':' + ver.v, RS = READING[rk];
   const banner = RS && RS.busy ? `<div class="zone" style="margin-bottom:12px"><b>Reading the artwork…</b> <span class="sm" id="readstep" data-key="${esc(rk)}">${esc(RS.step || '')}</span><div class="sm mute">Takes 1–3 minutes. Keep this tab open; you can look at other tabs meanwhile.</div></div>`
     : RS && RS.error ? `<div class="zone" style="margin-bottom:12px;border-inline-start:5px solid var(--crit)"><b class="critical">Reading stopped.</b> <span class="sm">${esc(RS.error)}</span>${RS.step ? `<div class="sm mute">Last step: ${esc(RS.step)}</div>` : ''}<div class="row" style="margin-top:8px"><button class="btn sm" id="scan2">Try again</button></div></div>`
-    : (!S.sample && !locked && ver.extracted && ver.extracted.source === 'built-in reader' ? '<div class="zone sm" style="margin-bottom:12px">Read with the built-in reader (no AI key set up). Text and numbers come straight from the file; the FSSAI logo and veg mark must be confirmed by a person on the <b>Label data</b> tab.</div>' : '')
+    : (!S.sample && !locked && ver.extracted && ver.extracted.source === 'built-in reader' ? '<div class="zone sm" style="margin-bottom:12px">Read with the built-in reader. Text and numbers come straight from the file' + ((ver.extracted.unreadable || []).length ? '; anything marked “Needs a human check” should be confirmed on the <b>Label data</b> tab' : '') + '.</div>' : '')
     + (ver.lastRead && ver.lastRead.ok === false && !RS ? `<div class="zone sm" style="margin-bottom:12px">The last reading attempt (${fmtD(ver.lastRead.at)}) stopped: ${esc(ver.lastRead.error || '')}</div>` : '')
     + (ver.extracted && ver.extracted.readWith && (ver.extracted.readWith.problems || []).length ? `<div class="zone sm" style="margin-bottom:12px">Some sections could not be read (${esc(ver.extracted.readWith.problems.join('; '))}). Results may have extra “Needs a human check” notes.</div>` : '');
   if (!ver.extracted) { el.innerHTML = banner + `<div class="empty">This version has not been read yet. ${!(RS && RS.busy) && !locked ? '<button class="btn pri" id="scan">Read artwork</button> or ' : ''}enter the label data in the <b>Label data</b> tab.</div>`; const b = $('#scan', el) || $('#scan2', el); if (b) b.onclick = () => rescan(aw, ver); const b2 = $('#scan2', el); if (b2) b2.onclick = () => rescan(aw, ver); return; }
@@ -709,7 +794,7 @@ function tabFindings(el, aw, ver, C, locked) {
     <div class="row">${!locked && !(RS && RS.busy) ? '<button class="btn sm" id="scan">Re-read artwork</button>' + (S.sample ? '<button class="btn sm" id="adv">Ask Claude for a second opinion</button>' : '') : ''}</div></div>
    ${f.length ? f.map(x => { const w = C.waived[x.id]; return `<article class="fnd ${w ? 'waived' : ''}" style="--sc:var(--${x.severity === 'critical' ? 'crit' : x.severity === 'major' ? 'maj' : x.severity === 'minor' ? 'min' : 'line'})">
      <div class="row"><span class="chip ${x.severity}">${SEVL[x.severity]}</span><span class="sm mute">${esc(x.category)}</span>${w ? '<span class="chip okc">Waived</span>' : ''}</div>
-     <h4>${esc(x.title)}</h4>${x.detail ? `<div class="sm">${esc(x.detail)}</div>` : ''}
+     <h4>${esc(x.title)}</h4>${x.detail ? `<div class="sm">${esc(x.detail)}</div>` : ''}${suggestHtml(x)}
      <div class="ref">${x.refUrl && /^https:\/\//.test(x.refUrl) ? `<a href="${esc(x.refUrl)}" target="_blank" rel="noopener">${esc(x.ref)}</a>` : esc(x.ref)}</div>
      ${w ? `<div class="sm" style="margin-top:6px">Waived by ${uidName(w.uid)} on ${fmtD(w.at)}: “${esc(w.reason)}”${w.uid === S.me && !locked ? ' <button class="btn sm" data-unwaive="' + esc(x.id) + '">Withdraw waiver</button>' : ''}</div>` : (canWaive && x.severity !== 'info' ? `<div style="margin-top:8px"><button class="btn sm" data-waive="${esc(x.id)}">Waive with justification…</button></div>` : '')}
    </article>`; }).join('') : '<div class="empty okc">No findings. Every check passed.</div>'}

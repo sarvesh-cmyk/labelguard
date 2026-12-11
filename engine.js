@@ -139,7 +139,8 @@
     ex = ex || {}; lib = lib || {}; ctx = ctx || {};
     var F = [], passes = [];
     function add(id, sev, cat, title, detail, ref, refUrl) {
-      F.push({ id: id, severity: sev, category: cat, title: title, detail: detail || '', ref: ref || '', refUrl: refUrl || '' });
+      var f = { id: id, severity: sev, category: cat, title: title, detail: detail || '', ref: ref || '', refUrl: refUrl || '' };
+      F.push(f); return f;
     }
     var liquid = (ex.physicalState || ctx.physicalState) === 'liquid';
     var allText = norm([ex.allText, ex.productName, (ex.claims || []).join(' . '), ex.ingredientsText].join(' . '));
@@ -266,7 +267,14 @@
       if (val == null) { add(cid, 'major', 'Claims', label + ' cannot be verified', (NUT[c.nutrient] ? NUT[c.nutrient].label : c.nutrient) + ' per 100 is missing from the nutrition table' + (c.basis === 'pctRDA100' ? ' or its RDA is not in the library' : '') + '.', c.ref, c.refUrl); return; }
       var ok = c.op === '>=' ? val >= limit - 1e-9 : (c.op === '<' ? val < limit : val <= limit + 1e-9);
       if (!ok && r && r.unsure) { add(cid, 'minor', 'Claims', label + ': confirm the value', 'Read from the picture as ' + round(val) + ' ' + basisTxt + ' (not cross-checked); the claim needs ' + (c.op || '<=') + ' ' + limit + '. Check the printed value.', c.ref, c.refUrl); return; }
-      if (!ok) add(cid, 'critical', 'Claims', label + ' is not supported by the nutrition values', 'Product has ' + round(val) + ' ' + basisTxt + '; the claim needs ' + (c.op || '<=') + ' ' + limit + '.' + (c.verified ? '' : ' (Threshold not yet verified in library.)'), c.ref, c.refUrl);
+      if (!ok) {
+        // what the product does qualify for: claims on the same nutrient and basis whose condition is met
+        var alts = (lib.claims || []).filter(function (o) { return o !== c && o.active !== false && o.nutrient === c.nutrient && (o.basis || 'per100') === (c.basis || 'per100') && (o.op || '<=') === (c.op || '<='); })
+          .filter(function (o) { var lm = liquid ? num(o.liquid) : num(o.solid); if (lm == null) return false; return o.op === '>=' ? val >= lm - 1e-9 : (o.op === '<' ? val < lm : val <= lm + 1e-9); })
+          .map(function (o) { return { text: o.claim, when: 'Product qualifies: ' + round(val) + ' ' + basisTxt + ' meets ' + (o.op || '<=') + ' ' + (liquid ? o.liquid : o.solid) + '.' }; });
+        var cf = add(cid, 'critical', 'Claims', label + ' is not supported by the nutrition values', 'Product has ' + round(val) + ' ' + basisTxt + '; the claim needs ' + (c.op || '<=') + ' ' + limit + '.' + (c.verified ? '' : ' (Threshold not yet verified in library.)'), c.ref, c.refUrl);
+        cf.suggest = alts.length ? alts : [{ text: 'Remove the claim', when: 'No claim on this nutrient is met at ' + round(val) + ' ' + basisTxt + '.' }, { text: 'Reformulate to reach ' + (c.op || '<=') + ' ' + limit + ' ' + basisTxt.replace(/^.*? per/, 'per'), when: 'Then the claim can stay as written.' }];
+      }
       else passes.push('Claim ' + label + ' meets its condition');
     });
     var unknownClaims = [];
@@ -282,7 +290,7 @@
     (lib.terms || []).forEach(function (t) {
       if (t.active === false) return;
       var hit = findAny(without(allText, t.exceptions), patternsOf(t));
-      if (hit) add('term:' + t.id, t.severity || 'major', t.body || 'Restricted wording', '"' + hit + '" — ' + (t.title || t.term), t.rule || '', t.ref, t.refUrl);
+      if (hit) { var tf = add('term:' + t.id, t.severity || 'major', t.body || 'Restricted wording', '"' + hit + '" — ' + (t.title || t.term), t.rule || '', t.ref, t.refUrl); if ((t.suggest || []).length) { tf.suggest = t.suggest; tf.hit = hit; } }
     });
 
     /* ---------- 6. Ingredients against the register ---------- */
@@ -347,6 +355,7 @@
     });
 
     /* ---------- 10. Extraction uncertainty ---------- */
+    (ex.labelIssues || []).forEach(function (t, i) { add('label:' + i, 'major', 'Nutrition information', t, 'Seen on the artwork text. Correct it before print.', 'FSS (Labelling & Display) Regs 2020, Reg 5(3)'); });
     if ((ex.uncertain || []).length) add('ocr', 'info', 'Legibility', (ex.uncertain.length) + ' item(s) could not be read with confidence', ex.uncertain.slice(0, 20).join(' · ') + '. If small print is hard to read for the scanner it may be for consumers too — check print size and contrast.', 'FSS (Labelling & Display) Regs 2020 — legibility');
 
     // de-duplicate ids (same rule hit twice)
@@ -404,7 +413,8 @@
     var raw = String(text || '').replace(/\r/g, '').replace(/[ \t\u00a0]+/g, ' ');
     if (hint.ocr) {   // common text-recognition slips on labels
       raw = raw.replace(/[{]/g, '(').replace(/[}]/g, ')').replace(/\bfssa[l1|!]\b/gi, 'FSSAI').replace(/\b[ul]c\.?\s*no\b/gi, 'Lic. No').replace(/\(\s*[f{]?g\s*\)|\bfg\)/g, '(g)').replace(/\b([Ff])[eo]t\b/g, '$1at')
-        .replace(/\b(Sug)ers\b/gi, '$1ars').replace(/\btre[ea]t\b/gi, 'treat').replace(/\bMi[lI1]?k\b/g, 'Milk').replace(/\b[kKlI1|]solate\b/g, 'Isolate').replace(/\bBi[lI1]ion\b/g, 'Billion').replace(/\bGlu[lt]en\b/g, 'Gluten').replace(/\bFi[bt][ret]{1,3}\b/g, 'Fibre').replace(/\bSodium\s*mg\)/gi, 'Sodium (mg)').replace(/([a-z]{3,})\.\s+(?=[a-z])/g, '$1, ')
+        .replace(/\b(Sug)ers\b/gi, '$1ars').replace(/\btre[ea]t\b/gi, 'treat').replace(/\bMi[lI1]?k\b/g, 'Milk').replace(/\b[kKlI1|]solate\b/g, 'Isolate').replace(/\bBi[lI1]ion\b/g, 'Billion').replace(/\bGlu[lt]en\b/g, 'Gluten').replace(/\bFi[bt][ret]{1,3}\b/g, 'Fibre').replace(/\bSodium\s*mg\)/gi, 'Sodium (mg)').replace(/([a-z]{3,})[.:;]\s+(?=[a-z])/g, '$1, ')
+        .replace(/(\d)\s*[¢©]\s*g\b/g, '$1 g').replace(/(\d)[¢©]/g, '$1').replace(/\bO\s?g\b/g, '0 g')
         .replace(/^[^A-Za-z0-9\n]{0,3}(?:[A-Za-z]{1}\s+)?(?=[A-Z])/gm, '');
     }
     var flat = raw.replace(/\s+/g, ' ');
@@ -443,36 +453,74 @@
     var hasPer100 = /per\s*100\s*(g|gm|ml)/i.test(flat);
     var startIdx = flat.search(/nutrition(al)?\s*(information|facts|composition|value|panel)/i);
     var zone = startIdx >= 0 ? raw.slice(Math.max(0, raw.toLowerCase().indexOf(flat.slice(startIdx, startIdx + 20).toLowerCase()))) : raw;
+    if (hint.ocr) zone = raw;   // headings are often misread in pictures: look for nutrient rows everywhere
     var segs = zone.split(/\n|,(?=\s*[A-Za-z])|;/);
     var seen = {};
-    segs.slice(0, 160).forEach(function (seg) {
+    segs.slice(0, hint.ocr ? 800 : 160).forEach(function (seg) {
       var s0 = norm(seg).replace(/^[^a-z]+/, '');
       var dash = s0.search(/\s[\u2013\u2014\-:]\s*[a-z]/);
       if (dash > 0 && !NUTS.some(function (n) { return s0.indexOf(n[0]) === 0; })) s0 = s0.slice(dash + 1).replace(/^[^a-z]+/, '');
       for (var j = 0; j < NUTS.length; j++) {
         var nm = NUTS[j][0], key = NUTS[j][1];
-        if (s0.indexOf(nm) !== 0 || seen[key]) continue;
+        if (s0.indexOf(nm) !== 0) continue;
+        if (seen[key] && !hint.ocr) continue;
         if (/[a-z]/.test(s0.charAt(nm.length)) ) continue; // "proteins" vs "protein blend" style guard below
         var rest = s0.slice(nm.length);
         if (/^\s*(blend|isolate|powder|concentrate|source|delivery|quality)/.test(rest)) continue;
         var unitM = rest.match(/\(\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\s*\)/) || rest.match(/\d\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\b/);
         var pct = null, nums = [];
         var re = /(-?\d+(?:\.\d+)?)\s*(%)?/g, m;
-        var body = rest.replace(/\(\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\s*\)/g, ' ');
+        var body = rest.replace(/\(\s*(kcal|kj|g|gm|mg|mcg|µg|ug|iu)\s*\)/g, ' ')
+          .replace(/(^|[^a-z])(nil|nd|n\.d\.?|not detected|bdl|below detection limit|traces?|absent)(?![a-z])/g, '$1 0 ');   // printed words that mean zero
         if (hint.ocr) { var fn = body.search(/\d/); if (fn >= 0) { var tail = body.slice(fn).search(/[a-z]{3,}/); if (tail > 0) body = body.slice(0, fn + tail); } }
         var strs = [];
         while ((m = re.exec(body))) { if (m[2]) pct = Number(m[1]); else { nums.push(Number(m[1])); strs.push(m[1]); } if (nums.length >= 3) break; }
-        if (!nums.length && pct == null) continue;
+        if (!nums.length && pct == null) {
+          if (hint.ocr && !seen[key]) { x.nutrition.push({ nutrient: key, label: seg.trim().slice(0, 60), unit: NUT[key].unit, per100: null, perServe: null, pctRDA: null, unsure: true, _n: 0 }); seen[key] = 1; }
+          if (hint.ocr) break; continue;
+        }
+        if (seen[key]) {   // the same row read twice (two reading passes): keep the reading with more numbers
+          var prevI = -1; x.nutrition.forEach(function (r, ix) { if (r.nutrient === key) prevI = ix; });
+          if (prevI < 0 || (x.nutrition[prevI]._n || 0) >= nums.length + (pct != null ? 1 : 0)) break;
+          x.nutrition.splice(prevI, 1);
+        }
+        var gAfter = key === 'energy' && /\d\s*(g|gm|mg)\b/.test(rest.replace(/\(\s*(kcal|kj)\s*\)/g, ''));
+        if (gAfter && unitM && /^(kcal|kj)$/.test(unitM[1])) { x.labelIssues = x.labelIssues || []; if (x.labelIssues.indexOf('Energy value is printed with "g" — energy must be in kcal') < 0) x.labelIssues.push('Energy value is printed with "g" — energy must be in kcal'); }
+        if (key === 'energy' && unitM && !/^(kcal|kj)$/.test(unitM[1]) && /\bkcal\b|\bkj\b/.test(nm + seg.toLowerCase())) {
+          x.labelIssues = x.labelIssues || []; if (!x.labelIssues.length || x.labelIssues.indexOf('Energy is printed with unit "' + unitM[1] + '" — energy must be in kcal') < 0) x.labelIssues.push('Energy is printed with unit "' + unitM[1] + '" — energy must be in kcal');
+          unitM = /kj/i.test(seg) && !/kcal/i.test(seg) ? [0, 'kj'] : [0, 'kcal'];
+        }
         var row = { nutrient: key, label: seg.trim().slice(0, 60), unit: unitM ? unitM[1].replace('gm', 'g').replace('ug', 'µg').replace('mcg', 'µg') : NUT[key].unit, per100: null, perServe: null, pctRDA: null };
         if (hasPer100 && nums.length >= 2) { row.per100 = nums[0]; row.perServe = nums[1]; row.pctRDA = pct != null ? pct : (nums.length >= 3 ? nums[2] : null); }
         else if (hasPer100 && nums.length === 1 && pct == null) { row.per100 = nums[0]; }
         else { row.perServe = nums[0]; row.pctRDA = pct != null ? pct : (nums.length >= 2 ? nums[1] : null); }
-        if (hint.ocr) row._s = strs.slice();
+        if (hint.ocr) { row._s = strs.slice(); row._n = nums.length + (pct != null ? 1 : 0); }
         x.nutrition.push(row); seen[key] = 1; break;
       }
     });
 
-    if (hint.ocr && x.nutrition.length) {
+    if (hint.ocr && x.nutrition.length && !hasPer100 && x.servingSize) {
+      // per-serve-only table: a value can't weigh more than the serving itself, so put back the lost decimal point
+      var restored = [];
+      x.nutrition.forEach(function (r) {
+        var t = (r._s || [])[0]; if (t == null || t.indexOf('.') >= 0 || r.perServe == null) return;
+        var cap = r.unit === 'g' ? x.servingSize : r.unit === 'kcal' ? 9 * x.servingSize : r.unit === 'kj' ? 38 * x.servingSize : null; if (!cap) return;
+        var d = /^0\d/.test(t) ? t.length - 1 : 0, v = Number(t) / Math.pow(10, d);
+        while (v > cap && d < 3) { d++; v = Number(t) / Math.pow(10, d); }
+        if (d) { r.perServe = v; restored.push(r); }
+        var p = (r._s || [])[1]; if (p != null && p.indexOf('.') < 0 && r.pctRDA != null) { if (/^0\d/.test(p)) r.pctRDA = Number(p) / Math.pow(10, p.length - 1); else if (p.length > 1) r.pctRaw = p; }
+      });
+      var gv = function (k) { var r = x.nutrition.filter(function (q) { return q.nutrient === k; })[0]; return r ? r.perServe : null; };
+      var En = gv('energy'), Pp = gv('protein') || 0, Cc = gv('carbohydrate'), Ff = gv('total_fat') || 0;
+      var energyOk = En != null && Cc != null && Math.abs(4 * Pp + 4 * Cc + 9 * Ff - En) <= Math.max(2, En * 0.12);
+      if (restored.length) {
+        if (!energyOk) restored.forEach(function (r) { r.unsure = true; });
+        x.uncertain.push('Decimal points restored in the nutrition table (picture text)' + (energyOk ? ' — energy agrees with protein, carbohydrate and fat' : '') + ' — confirm the values on the Label data tab');
+      }
+      x.nutrition.forEach(function (r) { delete r._s; delete r._n; });
+    }
+    x.nutrition.forEach(function (r) { delete r._n; if (!hasPer100) delete r._s; });
+    if (hint.ocr && hasPer100 && x.nutrition.length) {
       // Text recognised from a picture often drops decimal points ("68.68" -> "6868").
       // Restore them: per-100 x serving / 100 must equal per-serve, and the table uses one number of decimals.
       var P10 = function (d) { return Math.pow(10, d); };
@@ -522,14 +570,14 @@
     while ((lm = lre.exec(flat))) { var d = lm[1].replace(/\s/g, ''); if (d.length >= 14 && lic.indexOf(d.slice(0, 14)) < 0) lic.push(d.slice(0, 14)); }
     x.licenceNumbers = lic;
     if (hint.ocr && !lic.length) { var pl = flat.match(/(?:lic(?:en[cs]e)?\.?\s*no\.?|fssai)\s*[:\-]?\s*(\d[\d\s]{9,13}\d)/i); if (pl) x.uncertain.push('Licence number only partly read (' + pl[1].replace(/\s/g, '') + ') — check it on the artwork'); }
-    x.netQuantity = grab(/\bnet\s*(?:wt\.?|weight|quantity|qty|content)\.?\s*[:\-]?\s*(\d+(?:\.\d+)?\s*(?:kg|g|gm|grams?|mg|ml|l|ltr|litres?|capsules?|tablets?|sachets?|n))\b/i, 1);
+    x.netQuantity = grab(/\bnet\.?\s*(?:wt\.?|weight|quantity|qty|content)\.?\s*[:\-]?\s*(\d+(?:\.\d+)?\s*(?:kg|g|gm|grams?|mg|ml|l|ltr|litres?|capsules?|tablets?|sachets?|n))\b/i, 1);
     x.mrp = /\b(m\.?r\.?p|u\.?s\.?p|retail\s*sale\s*price)\b/i.test(flat) ? (grab(/\b(?:m\.?r\.?p|u\.?s\.?p|retail\s*sale\s*price)[^\n]{0,40}/i) || 'MRP (printed)') : null;
     x.consumerCare = grab(/\b(?:customer|consumer)\s*care[^.]{0,160}/i) || grab(/[\w.+-]+@[\w-]+\.[\w.]+/) || null;
     x.manufacturerAddress = grab(/\b(?:(?:manufactured|marketed|packed|owned|distributed|imported)(?:\s*(?:&|and)\s*\w+)*\s*by|mfd\.?\s*by|mkt\.?\s*by)\s*:?\s*[^]{10,300}?(?:\d{6}\b|$)/i)
       || grab(/\b(?:(?:manufactured|marketed|packed|owned|distributed|imported)(?:\s*(?:&|and)\s*\w+)*\s*by|mfd\.?\s*by|mkt\.?\s*by)\s*:?\s*[^]{10,330}?(?=\s*(?:fssai|lic\.|for any|call us|e-?mail|$))/i)
       || (hint.ocr ? grab(/\b(?:(?:manufactured|marketed|packed|owned|distributed|imported)(?:\s*(?:&|and)\s*\w+)*\s*by|mfd\.?\s*by|mkt\.?\s*by)\s*:?\s*[^]{10,180}/i) : null);
     x.mfgDate = grab(/\b(?:mfg|mfd|manufactur\w*|pkd|packed|packing)\.?\s*(?:date|on|dt)\b[^A-Za-z]{0,20}[^\n]{0,20}/i);
-    x.bestBefore = grab(/\b(?:best\s*before|use\s*by|expiry|exp\.?\s*date)\b[^\n.]{0,40}/i);
+    x.bestBefore = grab(/\b(?:best\s*before|use\s*by|expiry|exp\.?\s*(?:date|dt))\b[^\n.]{0,40}/i);
     x.batch = grab(/\b(?:batch|lot)\s*(?:no|number|code)?\.?\b[^\n]{0,20}/i);
     x.storage = grab(/\b(?:store[sd]?|storage)\b[^.]{3,160}/i);
     x.countryOfOrigin = grab(/\bcountry\s*of\s*origin\s*[:\-]?\s*([A-Za-z ]{3,30})/i, 1);
@@ -548,9 +596,32 @@
     return x;
   }
 
+  /* Check one line of copy (a claim, tagline or headline) against the library and suggest wording that can work. */
+  function checkLine(line, lib, ex) {
+    ex = ex || {};
+    var probe = Object.assign({}, ex, { allText: line, claims: [line], productName: ex.productName || 'x', ingredientsText: '', ingredients: [], unreadable: [], uncertain: [] });
+    if (!ex.nutrition) probe.nutrition = [];
+    var ev = evaluate(probe, lib, {});
+    var out = ev.findings.filter(function (f) { return /^(term:|claim:|label:)/.test(f.id) || f.category === 'Claims'; });
+    var liq = (ex.physicalState || '') === 'liquid';
+    out.forEach(function (f) {
+      var cm = /^claim:(.+)$/.exec(f.id), c = cm && (lib.claims || []).filter(function (q) { return q.id === cm[1]; })[0];
+      if (c && !f.suggest && /cannot be verified/.test(f.title)) {
+        var lim = liq ? c.liquid : c.solid, u = (c.unit || (NUT[c.nutrient] || {}).unit || '') + ' per 100 ' + (liq ? 'ml' : 'g');
+        f.suggest = [{ text: 'Allowed if ' + ((NUT[c.nutrient] || {}).label || c.nutrient) + ' is ' + (c.op || '<=') + ' ' + lim + ' ' + (c.basis === 'pctRDA100' ? '% of RDA per 100 ' + (liq ? 'ml' : 'g') : u), when: 'Pick the artwork above to check its numbers automatically.' }]
+          .concat((lib.claims || []).filter(function (o) { return o !== c && o.nutrient === c.nutrient && (o.op || '<=') === (c.op || '<=') && o.active !== false; }).map(function (o) { return { text: o.claim, when: 'Needs ' + (o.op || '<=') + ' ' + (liq ? o.liquid : o.solid) + ' ' + (o.basis === 'pctRDA100' ? '% of RDA per 100 ' + (liq ? 'ml' : 'g') : u) + '.' }; }));
+      }
+      if (f.hit && f.suggest) f.rewrites = f.suggest.filter(function (s) { return s.replace != null; }).map(function (s) {
+        if (s.whole) return { text: String(s.text).replace(/^["“]|["”]$/g, ''), when: s.when || '' };
+        var re = new RegExp(escapeRx(f.hit), 'i'); return { text: line.replace(re, s.replace).replace(/\s{2,}/g, ' ').replace(/^\s+|\s+$/g, '').replace(/^[a-z]/, function (c) { return c.toUpperCase(); }), when: s.when || '' };
+      }).filter(function (r) { return r.text && r.text.split(/\s+/).length >= 2 && r.text.toLowerCase() !== line.toLowerCase(); });
+    });
+    return { line: line, findings: out, ok: !out.some(function (f) { return f.severity === 'critical' || f.severity === 'major'; }) };
+  }
+
   function round(x) { return x == null ? '—' : (Math.abs(x) >= 10 ? Math.round(x * 10) / 10 : Math.round(x * 100) / 100); }
 
   var api = { NUTRIENTS: NUT, NUTRIENT_LIST: NUTRIENTS.map(function (n) { return n[0]; }), SEV: SEV, SEV_ORDER: SEV_ORDER,
-    evaluate: evaluate, score: score, status: status, parseLabelText: parseLabelText, convert: convert, nutrientKey: nutrientKey, norm: norm, num: num, slug: slug, round: round };
+    evaluate: evaluate, score: score, status: status, parseLabelText: parseLabelText, checkLine: checkLine, convert: convert, nutrientKey: nutrientKey, norm: norm, num: num, slug: slug, round: round };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Engine = api;
 })(typeof window !== 'undefined' ? window : this);
