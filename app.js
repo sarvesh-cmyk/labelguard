@@ -212,7 +212,7 @@ async function prepareLocal(files, progress) {
   for (const f of files) {
     progress('Reading ' + f.name);
     const buf = await f.arrayBuffer(); const h = await sha(buf);
-    const jpgs = /pdf/i.test(f.type) || /\.pdf$/i.test(f.name) ? await pdfToJpegs(buf, 6) : [await imageToJpeg(f)];
+    const jpgs = isDocx({ type: f.type, name: f.name }) ? [] : /pdf/i.test(f.type) || /\.pdf$/i.test(f.name) ? await pdfToJpegs(buf, 6) : [await imageToJpeg(f)];
     out.push({ file: f, sha256: h, jpgs });
   }
   return out;
@@ -221,8 +221,12 @@ async function uploadLocal(local, progress) {
   const meta = [], previews = [];
   for (const l of local) {
     progress('Uploading ' + l.file.name);
-    const up = await S.assets.upload(l.file);
-    meta.push({ assetId: up.id, name: l.file.name, type: l.file.type, size: l.file.size, sha256: l.sha256 });
+    const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    const fileBlob = isDocx({ type: l.file.type, name: l.file.name }) && l.file.type !== DOCX ? new Blob([l.file], { type: DOCX }) : l.file;
+    let up;
+    try { up = await S.assets.upload(fileBlob); }
+    catch (e) { if (isDocx({ type: l.file.type, name: l.file.name })) throw new Error('Word files cannot be stored in this version of the app. Save it as PDF and upload that.'); throw e; }
+    meta.push({ assetId: up.id, name: l.file.name, type: fileBlob.type || l.file.type, size: l.file.size, sha256: l.sha256 });
     for (const j of l.jpgs) { const u = await S.assets.upload(j); previews.push({ assetId: u.id, of: l.file.name }); }
   }
   return { files: meta, pages: previews };
@@ -286,6 +290,22 @@ async function renderSources(sources, progress) {
   const R = { tiles: [], overview: [], text: '' };
   for (const src of sources) {
     const isPdf = /pdf/i.test(src.type || '') || /\.pdf$/i.test(src.name || '');
+    if (isDocx(src)) {
+      progress(`Reading ${src.name || 'Word document'}…`);
+      const M = await mammothLib(); const ab = await src.blob.arrayBuffer();
+      const t = (await M.extractRawText({ arrayBuffer: ab })).value || '';
+      if (t.trim()) R.text += `\n[${src.name || 'document'}]\n` + t;
+      const imgs = [];
+      try { await M.convertToHtml({ arrayBuffer: ab }, { convertImage: M.images.imgElement(img => img.read('base64').then(b => { imgs.push({ type: img.contentType, b }); return { src: '' }; })) }); } catch (e) { }
+      for (const im of imgs.slice(0, 6)) {
+        try { const bin = Uint8Array.from(atob(im.b), c => c.charCodeAt(0)); const img = await loadImage(new Blob([bin], { type: im.type }));
+          if (img.naturalWidth < 300 && img.naturalHeight < 300) continue;
+          const big = document.createElement('canvas'); const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight)); big.width = Math.round(img.naturalWidth * k); big.height = Math.round(img.naturalHeight * k);
+          const x = big.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, big.width, big.height); x.drawImage(img, 0, 0, big.width, big.height);
+          R.overview.push(await overviewOf(big)); await cutTiles(big, R.overview.length, R.tiles); big.width = big.height = 0; } catch (e) { }
+      }
+      continue;
+    }
     if (isPdf) {
       const lib = await pdfjs();
       const doc = await lib.getDocument({ data: new Uint8Array(await src.blob.arrayBuffer()), isEvalSupported: false }).promise;
@@ -310,7 +330,107 @@ async function renderSources(sources, progress) {
   }
   return R;
 }
+const isDocx = src => /wordprocessingml/i.test(src.type || '') || /\.docx$/i.test(src.name || '');
+async function mammothLib() { if (window.mammoth) return window.mammoth; await loadScript('https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js'); return window.mammoth; }
+async function tesseractLib() { if (window.Tesseract) return window.Tesseract; await loadScript('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'); return window.Tesseract; }
 async function readArtwork(sources, aw, progress) {
+  if (S.sample) {
+    try { return await readWithAI(sources, aw, progress); }
+    catch (e) { if (!(e && (e.code === 'not_granted' || /not available/i.test(e.message || '')))) throw e; }
+  }
+  return readWithoutAI(sources, aw, progress);
+}
+/* Built-in reader: exact text from PDFs and Word files; text recognition (OCR) for images and
+   outlined PDFs; then rule-based parsing. Works with no AI key. Logos need a human check. */
+async function readWithoutAI(sources, aw, progress) {
+  progress = progress || (() => { });
+  const R = await renderSources(sources, progress);
+  let text = R.text, ocr = false, ocrText = '';
+  const marks = { veg: 0, nonveg: 0 };
+  // Veg / non-veg mark: look for the square outline with a filled shape inside, by colour.
+  for (let i = 0; i < R.tiles.length; i++) {
+    progress(`Looking for the veg / non-veg mark (${i + 1} of ${R.tiles.length})…`);
+    try { const c = await blobCanvas(R.tiles[i].blob, 900); const m = findFoodMarks(c); marks.veg += m.veg; marks.nonveg += m.nonveg; c.width = c.height = 0; } catch (e) { }
+  }
+  if (text.replace(/\s+/g, '').length < 300 && R.tiles.length) {
+    progress('Loading the text recogniser (first time takes a minute)…');
+    const T = await tesseractLib(); let i = 0, pass = '';
+    const worker = await T.createWorker('eng', 1, { logger: m => { if (m.status === 'recognizing text') progress(`Recognising text in section ${i + 1} of ${R.tiles.length}${pass}… ${Math.round((m.progress || 0) * 100)}%`); } });
+    try {
+      await worker.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '1' });   // automatic layout: keeps side-by-side columns apart
+      for (; i < R.tiles.length; i++) {
+        const base = await blobCanvas(R.tiles[i].blob, 0);
+        let best = null;
+        for (const deg of [0, 90, 270]) {
+          if (best && best.conf >= 70) break;           // good enough, skip the turned attempts
+          pass = deg ? ` (turned ${deg}°)` : '';
+          const { data } = await worker.recognize(prepForOcr(base, deg));
+          const conf = data.confidence || 0, t = (data.text || '').trim();
+          if (!best || conf > best.conf + 5) best = { conf, t };
+        }
+        if (best && best.conf >= 35) ocrText += '\n' + best.t;
+        base.width = base.height = 0;
+      }
+    } finally { await worker.terminate(); }
+    text += ocrText; ocr = true;
+  }
+  if (text.replace(/\s+/g, '').length < 20) throw new Error('No readable text was found in this file. Try the print PDF, or a sharper image.');
+  progress('Working out the label details…');
+  const x = cleanExtract(E.parseLabelText(text, { name: aw.name, physicalState: aw.physicalState, ocr }));
+  let unr = (x.unreadable || []).slice();
+  if (marks.veg && !marks.nonveg) { x.vegMark = 'veg'; unr = unr.filter(k => k !== 'vegMark'); }
+  else if (marks.nonveg && !marks.veg) { x.vegMark = 'nonveg'; unr = unr.filter(k => k !== 'vegMark'); }
+  // The FSSAI logo carries the word "fssai" on its own; the licence line has "FSSAI Lic. No." with it.
+  if (/(^|\n)[^a-z0-9\n]{0,4}fssai[^a-z0-9\n]{0,4}(\n|$)/i.test(ocrText) || /(^|\n)\s*fssai\s*(\n|$)/.test(text)) { x.fssaiLogo = 'yes'; unr = unr.filter(k => k !== 'fssaiLogo'); }
+  x.unreadable = unr;
+  x.source = 'built-in reader'; if (!x.allText) x.allText = text.slice(0, 30000);
+  x.readWith = { method: ocr ? 'built-in (text recognition)' : 'built-in (file text)', textLayer: !ocr, sections: R.tiles.length, sectionsRead: R.tiles.length, marks, problems: [] };
+  return x;
+}
+async function blobCanvas(blob, maxSide) {
+  const img = await loadImage(blob); const k = maxSide ? Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight)) : 1;
+  const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height); return c;
+}
+/* Grey, contrast-stretched, enlarged if small, optionally turned — gives the recogniser a cleaner page. */
+function prepForOcr(src, deg) {
+  const up = Math.max(src.width, src.height) < 1600 ? 2 : 1;
+  const w = src.width * up, h = src.height * up, side = deg % 180 ? [h, w] : [w, h];
+  const c = document.createElement('canvas'); c.width = side[0]; c.height = side[1];
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.translate(c.width / 2, c.height / 2); g.rotate(deg * Math.PI / 180); g.drawImage(src, -w / 2, -h / 2, w, h);
+  const d = g.getImageData(0, 0, c.width, c.height), a = d.data; let lo = 255, hi = 0; const L = new Uint8Array(a.length / 4);
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { const v = (a[i] * 299 + a[i + 1] * 587 + a[i + 2] * 114) / 1000 | 0; L[j] = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+  let dark = 0; for (let j = 0; j < L.length; j++) if (L[j] < 128) dark++;
+  const inv = dark > L.length * 0.55;                    // mostly dark background → light text: flip it
+  const span = Math.max(1, hi - lo);
+  for (let i = 0, j = 0; i < a.length; i += 4, j++) { let v = (L[j] - lo) * 255 / span; if (inv) v = 255 - v; a[i] = a[i + 1] = a[i + 2] = v; }
+  g.putImageData(d, 0, 0); return c;
+}
+/* Finds the FSSAI veg mark (green square outline with a green filled circle) and non-veg mark
+   (brown/red square outline with a filled triangle or circle). Returns counts found. */
+function findFoodMarks(c) {
+  const W = c.width, H = c.height, a = c.getContext('2d').getImageData(0, 0, W, H).data, out = { veg: 0, nonveg: 0 };
+  const isG = (r, g, b) => g > 80 && g > r * 1.3 && g > b * 1.15;
+  const isB = (r, g, b) => r > 80 && r > g * 1.45 && r > b * 1.6 && g < 140;
+  for (const [kind, test] of [['veg', isG], ['nonveg', isB]]) {
+    const lab = new Int32Array(W * H), comps = []; let n = 0;
+    for (let p = 0; p < W * H; p++) {
+      if (lab[p] || !test(a[p * 4], a[p * 4 + 1], a[p * 4 + 2])) continue;
+      n++; let cnt = 0, x0 = W, y0 = H, x1 = 0, y1 = 0; const st = [p]; lab[p] = n;
+      while (st.length) { const q = st.pop(), x = q % W, y = (q / W) | 0; cnt++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        for (const r of [q - 1, q + 1, q - W, q + W]) { if (r < 0 || r >= W * H || lab[r]) continue; if ((r % W) - x > 1 || x - (r % W) > 1) continue; if (test(a[r * 4], a[r * 4 + 1], a[r * 4 + 2])) { lab[r] = n; st.push(r); } } }
+      const w = x1 - x0 + 1, h = y1 - y0 + 1; if (w >= 4 && h >= 4 && w < W * 0.5) comps.push({ cnt, x0, y0, w, h, fill: cnt / (w * h), cx: x0 + w / 2, cy: y0 + h / 2 });
+    }
+    for (const o of comps) {
+      if (o.w < 12 || o.h / o.w < 0.85 || o.h / o.w > 1.18 || o.fill < 0.1 || o.fill > 0.55) continue;   // a square outline
+      const inner = comps.find(i => i !== o && Math.abs(i.cx - o.cx) < o.w * 0.12 && Math.abs(i.cy - o.cy) < o.h * 0.15 && i.w > o.w * 0.25 && i.w < o.w * 0.75 && i.fill > 0.4 && i.fill < 0.92);
+      if (inner) out[kind]++;
+    }
+  }
+  return out;
+}
+async function readWithAI(sources, aw, progress) {
   progress = progress || (() => { });
   const n = await maxImages(); if (!n) throw new Error('Image reading is not available for your account here; enter the label data by hand.');
   const R = await renderSources(sources, progress);
@@ -390,7 +510,7 @@ function cleanExtract(x) {
   return {
     productName: str(x.productName), brand: str(x.brand), physicalState: ['solid', 'liquid'].includes(x.physicalState) ? x.physicalState : null,
     servingSize: n(x.servingSize), servingUnit: ['g', 'ml'].includes(x.servingUnit) ? x.servingUnit : null,
-    nutrition: arr(x.nutrition).filter(r => r && typeof r === 'object').slice(0, 60).map(r => ({ nutrient: E.NUTRIENTS[r.nutrient] ? r.nutrient : (E.nutrientKey(r) || null), label: str(r.label) || '', per100: n(r.per100), perServe: n(r.perServe), pctRDA: n(r.pctRDA), unit: str(r.unit) || '' })),
+    nutrition: arr(x.nutrition).filter(r => r && typeof r === 'object').slice(0, 60).map(r => ({ nutrient: E.NUTRIENTS[r.nutrient] ? r.nutrient : (E.nutrientKey(r) || null), label: str(r.label) || '', per100: n(r.per100), perServe: n(r.perServe), pctRDA: n(r.pctRDA), unit: str(r.unit) || '', ...(r.unsure ? { unsure: true } : {}), ...(r.pctRaw ? { pctRaw: String(r.pctRaw) } : {}) })),
     ingredientsText: str(x.ingredientsText), ingredients: arr(x.ingredients).map(String).slice(0, 200),
     allergenStatement: str(x.allergenStatement), vegMark: ['veg', 'nonveg', 'none', 'unclear'].includes(x.vegMark) ? x.vegMark : 'unclear',
     fssaiLogo: x.fssaiLogo === true || x.fssaiLogo === 'yes' ? 'yes' : x.fssaiLogo === 'unclear' ? 'unclear' : 'no', licenceNumbers: arr(x.licenceNumbers).map(String),
@@ -427,8 +547,8 @@ function viewNew(v) {
   v.innerHTML = `<h1>New artwork</h1><p class="mute" style="max-width:68ch">Choose the print-ready artwork first (PDF or image, all panels). Claude reads it straight away and fills in the details below; check them and change anything that is wrong, then create it. It is then checked against the regulatory library, scored and sent to every department for approval.</p>
   ${!canUp ? `<div class="zone" style="margin:14px 0">${SA ? 'Uploading needs Contributor access or higher. Ask an admin to change your account.' : `Uploading needs Contributor access or higher on this artifact${S.me ? '' : ' and a signed-in view'}. Ask the owner to share it with you as a Contributor.`}</div>` : ''}
   <form id="nf" class="panel" style="margin-top:16px">
-   <div class="fld"><label for="n_files">1. Artwork files * (PDF, PNG, JPG — up to 6 pages read per PDF)</label><div class="drop"><input id="n_files" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple required></div>
-    <div class="row" style="margin-top:8px"><span id="n_read" class="sm mute">${S.sample ? 'Details fill in automatically once the files are read.' : 'Automatic reading is not available here; fill in the details by hand.'}</span></div><div class="prog" style="margin-top:6px"><i id="n_rprog"></i></div></div>
+   <div class="fld"><label for="n_files">1. Artwork files * (PDF, image or Word .docx — up to 4 pages read per PDF)</label><div class="drop"><input id="n_files" type="file" accept="application/pdf,image/png,image/jpeg,image/webp,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple required></div>
+    <div class="row" style="margin-top:8px"><span id="n_read" class="sm mute">Details fill in automatically once the files are read${S.sample ? '' : ' (built-in reader — logos are checked by a person)'}.</span></div><div class="prog" style="margin-top:6px"><i id="n_rprog"></i></div></div>
    <h3 style="margin:18px 0 8px">2. Check the details <span class="sm mute" id="n_hint"></span></h3>
    <div class="form">
    <div class="fld"><label for="n_name">Product name *</label><input id="n_name" required maxlength="140"></div>
@@ -453,7 +573,6 @@ function viewNew(v) {
     const tok = {}; S.np = tok;
     tok.local = prepareLocal(files, t => { if (S.np === tok) rmsg(t); });
     tok.extract = tok.local.then(async local => {
-      if (!S.sample) return null;
       if (S.np === tok) { rmsg('Claude is reading the artwork… (about a minute — you can start typing meanwhile)'); rbar(40); }
       return readArtwork(local.map(l => ({ blob: l.file, name: l.file.name, type: l.file.type })), { physicalState: $('#n_state').value }, t => { if (S.np === tok) rmsg(t); });
     });
@@ -493,14 +612,14 @@ function viewNew(v) {
     try {
       msg('Preparing files…'); const local = await tok.local;
       let extracted = null;
-      if (S.sample) { msg('Waiting for Claude to finish reading…'); bar(15); try { extracted = await tok.extract; } catch (err) { extracted = null; } }
+      msg('Waiting for the reading to finish…'); bar(15); try { extracted = await tok.extract; } catch (err) { extracted = null; }
       const name = $('#n_name').value.trim(); if (!name) { msg('Enter the product name.'); $('#n_name').focus(); btn.disabled = false; return; }
       const id = newId('aw');
       const aw = { name, sku: $('#n_sku').value.trim(), brand: $('#n_brand').value.trim(), category: $('#n_cat').value.trim(), packFormat: $('#n_pack').value, physicalState: $('#n_state').value, imported: $('#n_imp').checked, createdBy: S.me, createdAt: now(), updatedAt: now(), currentV: 1, autofilled: ids.filter(i => $('#' + i).closest('.fld').classList.contains('auto')).map(i => i.slice(2)) };
       bar(30); const prep = await uploadLocal(local, msg); bar(70);
       await S.db.doc('artworks/' + id).set(aw); aw.id = id;
       const ver = { v: 1, createdBy: S.me, createdAt: now(), files: prep.files, pages: prep.pages, note: $('#n_note').value.trim(), extracted: extracted || null };
-      if (!ver.extracted && S.sample) { msg('Reading the artwork with Claude…'); try { ver.extracted = await readArtwork(local.map(l => ({ blob: l.file, name: l.file.name, type: l.file.type })), aw, msg); } catch (err) { toast('Automatic reading failed: ' + (err.message || err.code) + '. Enter the label data by hand.', true); } }
+      if (!ver.extracted) { msg('Reading the artwork…'); try { ver.extracted = await readArtwork(local.map(l => ({ blob: l.file, name: l.file.name, type: l.file.type })), aw, msg); } catch (err) { toast('Automatic reading failed: ' + (err.message || err.code) + '. Enter the label data by hand.', true); } }
       await S.db.doc(`artworks/${id}/versions/v1`).set(ver);
       bar(90); await writeSummary(aw, ver);
       const g = tok.gtin || gtinOf(aw.sku) || ver.extracted?.gtin || gtinOf(local.map(l => l.file.name).join(' '));
@@ -534,7 +653,7 @@ function viewArtwork(v, id, fromData) {
     <p class="mute" style="margin:6px 0 10px">${esc([aw.sku, aw.brand, aw.category, aw.packFormat, aw.physicalState, aw.imported ? 'imported' : ''].filter(Boolean).join(' · '))}</p>
     <div class="row"><span class="st st-${st.code}" style="font-size:16px">${esc(st.label)}</span>${!isLatest ? '<span class="chip major">Viewing an older version</span>' : ''}${C.rel ? `<span class="chip okc">Released ${fmtD(C.rel.at)}</span>` : ''}</div>
     <div class="row" style="margin-top:12px"><span class="sm mute">Version</span>${S.versions.map(x => `<button class="btn sm ${x === ver ? 'pri' : ''}" data-v="${x.v}">v${x.v}</button>`).join('')}
-     ${isLatest && S.assets && !C.rel ? '<label class="btn sm" style="cursor:pointer">Upload new version<input type="file" id="nv" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden></label>' : ''}${C.rel && isLatest && S.assets ? '<label class="btn sm" style="cursor:pointer">Start revision (new version)<input type="file" id="nv" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden></label>' : ''}</div>
+     ${isLatest && S.assets && !C.rel ? '<label class="btn sm" style="cursor:pointer">Upload new version<input type="file" id="nv" accept="application/pdf,image/png,image/jpeg,image/webp,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple hidden></label>' : ''}${C.rel && isLatest && S.assets ? '<label class="btn sm" style="cursor:pointer">Start revision (new version)<input type="file" id="nv" accept="application/pdf,image/png,image/jpeg,image/webp,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" multiple hidden></label>' : ''}</div>
    </div>
    <div class="verdict panel">${ring}<div class="sm">${sc ? E.SEV_ORDER.map(s => `<div class="${s}"><b>${sc.counts[s] || 0}</b> ${SEVL[s].toLowerCase()}</div>`).join('') + `<div class="mute">Gate: ≥ ${cfg().minScore}, no critical</div>` : '<span class="mute">Scan or enter label data to score.</span>'}</div></div>
   </div>
@@ -561,7 +680,7 @@ async function newVersion(aw, latest, files) {
     const prep = await prepareFiles(files, t => { const m = $('#nvm'); if (m) m.textContent = t; });
     const ver = { v, createdBy: S.me, createdAt: now(), files: prep.files, pages: prep.pages, note: '', extracted: null, previous: latest?.v || null };
     await S.db.doc(`artworks/${aw.id}/versions/v${v}`).set(ver);
-    if (S.sample) { note('Reading version ' + v + ' with Claude… <span id="nvm"></span>'); try { ver.extracted = await readArtwork(await sourcesForVersion(ver), aw, t => { const m = $('#nvm'); if (m) m.textContent = t; }); } catch (e) { toast('Automatic reading failed — label data copied from the previous version; check it against the new artwork.', true); } }
+    { note('Reading version ' + v + '… <span id="nvm"></span>'); try { ver.extracted = await readArtwork(await sourcesForVersion(ver), aw, t => { const m = $('#nvm'); if (m) m.textContent = t; }); } catch (e) { toast('Automatic reading failed — label data copied from the previous version; check it against the new artwork.', true); } }
     if (!ver.extracted && latest?.extracted) ver.extracted = { ...latest.extracted, source: 'copied from v' + latest.v, extractedAt: now() };
     if (ver.extracted) await S.db.doc(`artworks/${aw.id}/versions/v${v}`).update({ extracted: ver.extracted });
     await writeSummary(aw, ver); S.selV = v; note(''); toast('Version ' + v + ' created. Earlier approvals do not carry over.');
@@ -572,16 +691,16 @@ function tabFindings(el, aw, ver, C, locked) {
   const rk = aw.id + ':' + ver.v, RS = READING[rk];
   const banner = RS && RS.busy ? `<div class="zone" style="margin-bottom:12px"><b>Reading the artwork…</b> <span class="sm" id="readstep" data-key="${esc(rk)}">${esc(RS.step || '')}</span><div class="sm mute">Takes 1–3 minutes. Keep this tab open; you can look at other tabs meanwhile.</div></div>`
     : RS && RS.error ? `<div class="zone" style="margin-bottom:12px;border-inline-start:5px solid var(--crit)"><b class="critical">Reading stopped.</b> <span class="sm">${esc(RS.error)}</span>${RS.step ? `<div class="sm mute">Last step: ${esc(RS.step)}</div>` : ''}<div class="row" style="margin-top:8px"><button class="btn sm" id="scan2">Try again</button></div></div>`
-    : (!S.sample && !locked ? '<div class="zone sm" style="margin-bottom:12px">Automatic reading is not available in this view. Open Compliant in Claude (signed in), reload the page and click <b>Allow</b> if Claude asks for permission.</div>' : '')
+    : (!S.sample && !locked && ver.extracted && ver.extracted.source === 'built-in reader' ? '<div class="zone sm" style="margin-bottom:12px">Read with the built-in reader (no AI key set up). Text and numbers come straight from the file; the FSSAI logo and veg mark must be confirmed by a person on the <b>Label data</b> tab.</div>' : '')
     + (ver.lastRead && ver.lastRead.ok === false && !RS ? `<div class="zone sm" style="margin-bottom:12px">The last reading attempt (${fmtD(ver.lastRead.at)}) stopped: ${esc(ver.lastRead.error || '')}</div>` : '')
     + (ver.extracted && ver.extracted.readWith && (ver.extracted.readWith.problems || []).length ? `<div class="zone sm" style="margin-bottom:12px">Some sections could not be read (${esc(ver.extracted.readWith.problems.join('; '))}). Results may have extra “Needs a human check” notes.</div>` : '');
-  if (!ver.extracted) { el.innerHTML = banner + `<div class="empty">This version has not been read yet. ${S.sample && !(RS && RS.busy) ? '<button class="btn pri" id="scan">Read artwork with Claude</button> or ' : ''}enter the label data in the <b>Label data</b> tab.</div>`; const b = $('#scan', el) || $('#scan2', el); if (b) b.onclick = () => rescan(aw, ver); const b2 = $('#scan2', el); if (b2) b2.onclick = () => rescan(aw, ver); return; }
+  if (!ver.extracted) { el.innerHTML = banner + `<div class="empty">This version has not been read yet. ${!(RS && RS.busy) && !locked ? '<button class="btn pri" id="scan">Read artwork</button> or ' : ''}enter the label data in the <b>Label data</b> tab.</div>`; const b = $('#scan', el) || $('#scan2', el); if (b) b.onclick = () => rescan(aw, ver); const b2 = $('#scan2', el); if (b2) b2.onclick = () => rescan(aw, ver); return; }
   const f = C.ev.findings.slice().sort((a, b) => E.SEV_ORDER.indexOf(a.severity) - E.SEV_ORDER.indexOf(b.severity));
   const canWaive = isReg() && !locked && C.dh;
   const adv = ver.advisory;
   el.innerHTML = banner + `
    <div class="row" style="justify-content:space-between;margin-bottom:12px"><p class="sm mute" style="margin:0">${f.length} finding(s), ${C.ev.passes.length} checks passed. Checked against the library as it is now${ver.extracted.source ? ' · data source: ' + esc(ver.extracted.source) : ''}.</p>
-    <div class="row">${S.sample && !locked && !(RS && RS.busy) ? '<button class="btn sm" id="scan">Re-read artwork</button><button class="btn sm" id="adv">Ask Claude for a second opinion</button>' : ''}</div></div>
+    <div class="row">${!locked && !(RS && RS.busy) ? '<button class="btn sm" id="scan">Re-read artwork</button>' + (S.sample ? '<button class="btn sm" id="adv">Ask Claude for a second opinion</button>' : '') : ''}</div></div>
    ${f.length ? f.map(x => { const w = C.waived[x.id]; return `<article class="fnd ${w ? 'waived' : ''}" style="--sc:var(--${x.severity === 'critical' ? 'crit' : x.severity === 'major' ? 'maj' : x.severity === 'minor' ? 'min' : 'line'})">
      <div class="row"><span class="chip ${x.severity}">${SEVL[x.severity]}</span><span class="sm mute">${esc(x.category)}</span>${w ? '<span class="chip okc">Waived</span>' : ''}</div>
      <h4>${esc(x.title)}</h4>${x.detail ? `<div class="sm">${esc(x.detail)}</div>` : ''}
@@ -591,7 +710,7 @@ function tabFindings(el, aw, ver, C, locked) {
    <details style="margin-top:14px"><summary class="sm">Checks passed (${C.ev.passes.length})</summary><ul class="sm mute">${C.ev.passes.map(p => `<li>${esc(p)}</li>`).join('')}</ul></details>
    ${adv ? `<section class="zone" style="margin-top:16px"><h3>Claude's second opinion <span class="sm mute">(advisory, not scored · ${fmtD(adv.at)})</span></h3>${(adv.items || []).map(i => `<div style="margin-top:8px"><span class="chip ${i.severity === 'major' ? 'major' : 'minor'}">${esc(i.severity)}</span> <b>${esc(i.title)}</b><div class="sm">${esc(i.detail)}</div></div>`).join('') || '<p class="sm">No further concerns raised.</p>'}</section>` : ''}
    ${S.lib.watch.length ? `<section style="margin-top:16px"><h3>On the regulatory watch</h3>${S.lib.watch.filter(w => w.active !== false).map(w => `<div class="sm" style="margin-top:6px"><span class="chip ${w.status === 'pending' ? 'major' : 'minor'}">${esc(w.status)}</span> <b>${esc(w.title)}</b> — ${esc(w.effective || '')}. ${esc(w.detail || '')}</div>`).join('')}</section>` : ''}`;
-  const b = $('#scan', el); if (b) b.onclick = () => { if (b.dataset.sure !== '1' && ver.extracted.source !== 'claude' ) { b.dataset.sure = '1'; b.textContent = 'Replace hand-edited data? Click again'; return; } rescan(aw, ver); };
+  const b = $('#scan', el); if (b) b.onclick = () => { if (b.dataset.sure !== '1' && /edited/.test(ver.extracted.source || '')) { b.dataset.sure = '1'; b.textContent = 'Replace hand-edited data? Click again'; return; } rescan(aw, ver); };
   const b2 = $('#scan2', el); if (b2) b2.onclick = () => rescan(aw, ver);
   const a = $('#adv', el); if (a) a.onclick = () => advisory(aw, ver, a);
   $$('[data-waive]', el).forEach(btn => btn.onclick = () => waive(aw, ver, C, btn.dataset.waive));
