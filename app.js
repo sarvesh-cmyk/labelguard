@@ -96,7 +96,7 @@ async function fillNames() {
   $$('.who[data-uid]').forEach(e => e.textContent = S.names[e.dataset.uid] || 'Someone');
 }
 
-const BUILD = 'v7 · 11 Dec 2026';
+const BUILD = 'v8 · 11 Dec 2026';
 document.addEventListener('DOMContentLoaded', () => { const n = document.getElementById('nav'); if (n && !document.getElementById('lgbuild')) { const b = document.createElement('span'); b.id = 'lgbuild'; b.className = 'sm'; b.style.cssText = 'margin-inline-start:auto;opacity:.75;align-self:center'; b.textContent = BUILD; n.appendChild(b); } });
 if (document.readyState !== 'loading') setTimeout(() => document.dispatchEvent(new Event('DOMContentLoaded')), 0);
 /* ---------- routing ---------- */
@@ -315,7 +315,7 @@ async function renderSources(sources, progress) {
       for (let p = 1; p <= Math.min(doc.numPages, MAX_PAGES); p++) {
         progress(`Rendering page ${p} of ${src.name || 'artwork'} at full resolution…`);
         const page = await doc.getPage(p);
-        try { const tc = await page.getTextContent(); const t = tc.items.map(i => (i.str || '') + (i.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim(); if (t) R.text += `\n[${src.name || 'file'} — page ${p}]\n` + t; } catch (e) { }
+        try { const tc = await page.getTextContent(); (R.big = R.big || []).push(...tc.items.filter(i => i.str && i.str.trim().length > 1 && i.transform).map(i => ({ t: i.str.trim(), h: Math.hypot(i.transform[2], i.transform[3]), y: -i.transform[5], x: i.transform[4] }))); const t = tc.items.map(i => (i.str || '') + (i.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim(); if (t) R.text += `\n[${src.name || 'file'} — page ${p}]\n` + t; } catch (e) { }
         const vp0 = page.getViewport({ scale: 1 }); const vp = page.getViewport({ scale: Math.min(4, MAX_SIDE / Math.max(vp0.width, vp0.height)) });
         const big = document.createElement('canvas'); big.width = Math.round(vp.width); big.height = Math.round(vp.height);
         const x = big.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, big.width, big.height);
@@ -403,6 +403,15 @@ async function readWithoutAI(sources, aw, progress) {
   progress('Working out the label details…');
   const x = cleanExtract(E.parseLabelText(text, { name: aw.name, physicalState: aw.physicalState, ocr }));
   let unr = (x.unreadable || []).slice();
+  if (!x.productName && (R.big || []).length) {   // PDF: the product name is set in the largest type
+    const skip = /nutrition|ingredient|serving|net\s*w|mrp|batch|www\.|\.com|rebuilt|^\W*$|^\d/i;
+    const cand = R.big.filter(b => !skip.test(b.t) && b.t.replace(/[^A-Za-z]/g, '').length >= 3).sort((a, b) => b.h - a.h);
+    if (cand.length) {
+      const top = cand[0], same = cand.filter(b => b.h >= top.h * 0.25 && Math.abs(b.x - top.x) < top.h * 3 && Math.abs(b.y - top.y) < top.h * 1.2).sort((a, b) => a.y - b.y || a.x - b.x);
+      const seen = new Set(), parts = same.map(b => b.t).filter(t => !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase()));
+      const nm = parts.join(' ').replace(/\s+/g, ' ').trim(); if (nm.length >= 4 && nm.length <= 80) x.productName = nm;
+    }
+  }
   if (!x.productName && bigLines.length) {   // the product name is usually the biggest text on the pack
     const skip = /nutrition|ingredient|information|serving|per\s*serve|net\s*w|mrp|batch|customer|manufactured|marketed|www\.|\.com|clinically|proven|daily/i;
     const cand = bigLines.filter(l => l.w > l.h * 2 && !skip.test(l.t) && !/trademark|registration|registered/i.test(l.t) && l.t.replace(/[^A-Za-z]/g, '').length >= 4).sort((a, b) => b.h - a.h);
@@ -413,7 +422,7 @@ async function readWithoutAI(sources, aw, progress) {
     }
   }
   if (!x.productName) {   // built-in reader can't judge the brand name on the front; the file name usually carries it
-    const nm = sources.map(s => String(s.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/\d{8,14}/g, ' ').replace(/[_]+/g, ' ').replace(/\b(front|back|side|f|b|fop|bop|final|artwork|aw|v\d+)\b/gi, ' ').replace(/[\s\-]+$/g, '').replace(/\s+/g, ' ').trim()).find(t => t.length >= 3);
+    const nm = sources.map(s => String(s.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/\(\d+\)/g, ' ').replace(/\d+\s*[x×*]\s*\d+(\s*[x×*]\s*\d+)?\s*mm/gi, ' ').replace(/\b\d{1,2}[-.]\d{1,2}[-.]\d{2,4}\b/g, ' ').replace(/\b(new|kld|old|rev\w*|draft|print|cdr|flat bottom|stand ?up|pouch|carton|label|sticker|jar)\b/gi, ' ').replace(/\d{8,14}/g, ' ').replace(/[_]+/g, ' ').replace(/\b(front|back|side|f|b|fop|bop|final|artwork|aw|v\d+)\b/gi, ' ').replace(/[\s\-]+$/g, '').replace(/\s+/g, ' ').trim()).find(t => t.length >= 3);
     if (nm) x.productName = nm;
   }
   const gFile = gtinOf(sources.map(s => s.name || '').join(' '));
@@ -634,8 +643,10 @@ function viewNew(v) {
     const tok = {}; S.np = tok;
     tok.local = prepareLocal(files, t => { if (S.np === tok) rmsg(t); });
     tok.extract = tok.local.then(async local => {
-      if (S.np === tok) { rmsg('Claude is reading the artwork… (about a minute — you can start typing meanwhile)'); rbar(40); }
-      return readArtwork(local.map(l => ({ blob: l.file, name: l.file.name, type: l.file.type })), { physicalState: $('#n_state').value }, t => { if (S.np === tok) rmsg(t); });
+      if (S.np === tok) { rmsg('Reading the artwork… (you can start typing meanwhile)'); rbar(40); }
+      const srcs = local.map(l => ({ blob: l.file, name: l.file.name, type: l.file.type }));
+      const r = await readArtwork(srcs, { physicalState: $('#n_state').value }, t => { if (S.np === tok) rmsg(t); });
+      return r || readWithoutAI(srcs, { physicalState: $('#n_state').value }, t => { if (S.np === tok) rmsg(t); });
     });
     tok.extract.then(async x => {
       if (S.np !== tok) return; rbar(100);
