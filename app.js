@@ -362,7 +362,7 @@ async function readWithoutAI(sources, aw, progress) {
         const base = await blobCanvas(R.tiles[i].blob, 0);
         let best = null;
         for (const deg of [0, 90, 270]) {
-          if (best && best.conf >= 70) break;           // good enough, skip the turned attempts
+          if (best && best.conf >= 45) break;           // readable upright: skip the slower turned attempts
           pass = deg ? ` (turned ${deg}°)` : '';
           const { data } = await worker.recognize(prepForOcr(base, deg));
           const conf = data.confidence || 0, t = (data.text || '').trim();
@@ -378,6 +378,12 @@ async function readWithoutAI(sources, aw, progress) {
   progress('Working out the label details…');
   const x = cleanExtract(E.parseLabelText(text, { name: aw.name, physicalState: aw.physicalState, ocr }));
   let unr = (x.unreadable || []).slice();
+  if (!x.productName) {   // built-in reader can't judge the brand name on the front; the file name usually carries it
+    const nm = sources.map(s => String(s.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/\d{8,14}/g, ' ').replace(/[_]+/g, ' ').replace(/\b(front|back|side|f|b|fop|bop|final|artwork|aw|v\d+)\b/gi, ' ').replace(/[\s\-]+$/g, '').replace(/\s+/g, ' ').trim()).find(t => t.length >= 3);
+    if (nm) x.productName = nm;
+  }
+  const gFile = gtinOf(sources.map(s => s.name || '').join(' '));
+  if (gFile) x.gtin = gFile;   // the barcode number in the file name beats one read from a picture
   if (marks.veg && !marks.nonveg) { x.vegMark = 'veg'; unr = unr.filter(k => k !== 'vegMark'); }
   else if (marks.nonveg && !marks.veg) { x.vegMark = 'nonveg'; unr = unr.filter(k => k !== 'vegMark'); }
   // The FSSAI logo carries the word "fssai" on its own; the licence line has "FSSAI Lic. No." with it.
